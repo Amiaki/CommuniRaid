@@ -34,7 +34,7 @@ Design doc v0.1 — addon-only, no backend, gossip-propagated (Wuber-style)
   - Rate-limit locally: ignore >N reviews/hour from one author.
 
 ## 3. Comm layer (Core of the whole addon)
-- `RegisterAddonMessagePrefix("MUSTER")`, chunked serialization via LibSerialize + LibDeflate (standard Ace stack) to fit the 255-byte cap, reassembled by message id + chunk index, with a short TTL to drop incomplete sets.
+- `RegisterAddonMessagePrefix("CRAID")`, chunked serialization via LibSerialize + LibDeflate (standard Ace stack) to fit the 255-byte cap, reassembled by message id + chunk index, with a short TTL to drop incomplete sets.
 - Broadcast channel: same approach as Wuber — default to a channel that's actually populated (GUILD when in one, else a joined custom channel), plus **mandatory relay**: every client rebroadcasts every *valid, newly-seen* record it receives (dedup by content hash) so data hops across layers/zones the way Wuber's driver list does. Relay depth cap + per-record cooldown to avoid storms.
 - Every record carries: `recordType, schemaVersion, authorName, contentHash, timestamp`. Receiver validates author == required signer for that record type (leader for RaidEvent, self for Profile/Progress, participant for Signup/Review) before accepting or relaying.
 - Conflict resolution: last-write-wins by timestamp per (recordId, field-set), never merge partial edits blindly.
