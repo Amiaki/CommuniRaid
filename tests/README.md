@@ -24,7 +24,34 @@ What it covers:
 - the validation gate: required fields, contentHash integrity, and the RaidEvent `authorName == leader` rule
 - dedup by contentHash, the bounded seen-hash table, the relay hop cap, and gossip that stops on its own
 
-**This is a logic-only harness.** It does not show that the addon works in game.
+## Core + UI logic tests
+
+```sh
+lua5.1 tests/run_core_tests.lua
+```
+
+`run_core_tests.lua` loads `CommuniRaid/Core/Core.lua` and
+`CommuniRaid/UI/UILogic.lua` with a mock Comm that records `Broadcast` calls and
+lets a test push fake incoming records into the registered handlers. Two
+integration tests load the real `Comm.lua` on two clients in a fake guild.
+Dates are built with `os.time` tables, so results do not depend on the
+machine's timezone.
+
+What it covers:
+- `CreateEvent` / `Signup` local storage and broadcast, and input validation
+- roster slot counts (only `SIGNED_UP` fills a slot) and refusing sign-ups for a full role
+- last-write-wins merge, including equal-timestamp tie-breaks and stale updates
+- rejecting invalid incoming role/status/author, and RaidEvent eventId hijacking
+- `GetEventsForDay` day boundaries and `GetUpcomingEvents` ordering/limit
+- `OnChange` firing for local and network changes, and not for no-op merges
+- UILogic helpers: which signup buttons are enabled, form parsing, date helpers
+
+`UI.lua` (the CreateFrame widgets) is not loaded. Only a real client can
+exercise it.
+
+## Limits
+
+**These are logic-only harnesses.** They do not show that the addon works in game.
 No real WoW: Forever client is available in this environment, so the following
 are untested and need a separate in-client check:
 - real `CHAT_MSG_ADDON` sender name formats

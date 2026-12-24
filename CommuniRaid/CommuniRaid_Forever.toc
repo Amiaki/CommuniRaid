@@ -7,4 +7,5 @@
 
 Core\Core.lua
 Comm\Comm.lua
+UI\UILogic.lua
 UI\UI.lua

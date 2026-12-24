@@ -1,0 +1,648 @@
+-- Standalone logic tests for CommuniRaid/Core/Core.lua and CommuniRaid/UI/UILogic.lua.
+-- Run from the repo root:  lua5.1 tests/run_core_tests.lua
+--
+-- Most tests load Core.lua + UILogic.lua into a private globals environment
+-- (setfenv) with a mock Comm that records Broadcast calls and lets a test push
+-- fake incoming records straight into the registered handlers. The last tests
+-- load the real Comm.lua on two clients joined by a fake GUILD network to check
+-- Core and Comm together.
+-- UI.lua itself (CreateFrame widgets) is not loaded: it needs a WoW client.
+
+local scriptDir = (arg and arg[0] or ""):match("^(.*)[/\\]") or "."
+local ROOT = scriptDir .. "/../CommuniRaid"
+local CORE_PATH = ROOT .. "/Core/Core.lua"
+local COMM_PATH = ROOT .. "/Comm/Comm.lua"
+local LOGIC_PATH = ROOT .. "/UI/UILogic.lua"
+
+-- Fixed "now": noon local time, 2026-12-24. Expectations are built with
+-- os.time tables too, so results do not depend on the machine's timezone.
+local NOW = os.time({ year = 2026, month = 12, day = 24, hour = 12, min = 0, sec = 0 })
+local function at(day, hour, min)
+    return os.time({ year = 2026, month = 12, day = day, hour = hour, min = min or 0, sec = 0 })
+end
+
+---------------------------------------------------------------------------
+-- Client environment
+---------------------------------------------------------------------------
+
+local function newEnv(name, clock)
+    local c = { name = name, frames = {}, log = {}, clock = clock or { now = NOW } }
+    local env = setmetatable({}, { __index = _G })
+    env._G = env
+    env.CreateFrame = function()
+        local f = { events = {} }
+        function f:RegisterEvent(e) self.events[e] = true end
+        function f:SetScript(_, fn) self.onEvent = fn end
+        c.frames[#c.frames + 1] = f
+        return f
+    end
+    env.UnitName = function(unit) if unit == "player" then return name end end
+    env.time = function(t)
+        if t then return os.time(t) end
+        return c.clock.now
+    end
+    env.date = os.date
+    env.DEFAULT_CHAT_FRAME = { AddMessage = function(_, msg) c.log[#c.log + 1] = msg end }
+    env.geterrorhandler = function() return function(err) error(err, 0) end end
+    c.env = env
+
+    function c:fire(event, ...)
+        for _, f in ipairs(self.frames) do
+            if f.events[event] and f.onEvent then f.onEvent(f, event, ...) end
+        end
+    end
+    function c:load(path)
+        local chunk = assert(loadfile(path))
+        setfenv(chunk, env)
+        chunk()
+    end
+    return c
+end
+
+-- Mock Comm: Broadcast records a copy and returns a fake hash (or fails with
+-- c.commFail); push() delivers a record to the registered handlers.
+local function newMockClient(name)
+    local c = newEnv(name)
+    c.broadcasts = {}
+    c.handlers = {}
+    local hashCounter = 0
+    c.env.CommuniRaid = {
+        Comm = {
+            Broadcast = function(record)
+                local copy = {}
+                for k, v in pairs(record) do copy[k] = v end
+                c.broadcasts[#c.broadcasts + 1] = copy
+                if c.commFail then return false, c.commFail end
+                hashCounter = hashCounter + 1
+                return true, string.format("hash%04d", hashCounter)
+            end,
+            RegisterHandler = function(recordType, fn)
+                c.handlers[recordType] = c.handlers[recordType] or {}
+                table.insert(c.handlers[recordType], fn)
+            end,
+        },
+    }
+    c:load(CORE_PATH)
+    c:load(LOGIC_PATH)
+    c:fire("ADDON_LOADED", "CommuniRaid")
+    c.Core = c.env.CommuniRaid.Core
+    c.Logic = c.env.CommuniRaid.UILogic
+
+    function c:push(recordType, fields)
+        local r = { recordType = recordType, schemaVersion = 1, hopCount = 1 }
+        for k, v in pairs(fields) do r[k] = v end
+        for _, fn in ipairs(self.handlers[recordType] or {}) do
+            local copy = {}
+            for k, v in pairs(r) do copy[k] = v end
+            fn(copy, (r.authorName or "?") .. "-Forever")
+        end
+    end
+    function c:db() return self.env.CommuniRaidDB end
+    function c:watch()
+        local calls = {}
+        self.Core:OnChange(function(kind, record) calls[#calls + 1] = { kind = kind, record = record } end)
+        return calls
+    end
+    return c
+end
+
+local function remoteEvent(leader, extra)
+    local r = {
+        authorName = leader,
+        eventId = leader .. "-1767000000-1234",
+        raidName = "Molten Core",
+        difficulty = "Normal",
+        startTime = at(26, 20),
+        leader = leader,
+        tankSlots = 2, healSlots = 8, dpsSlots = 30,
+        description = "",
+        recurring = false,
+        timestamp = NOW - 100,
+        contentHash = "remote" .. leader,
+    }
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+end
+
+local function remoteSignup(player, eventId, extra)
+    local r = {
+        authorName = player,
+        eventId = eventId,
+        player = player,
+        role = "DPS",
+        status = "SIGNED_UP",
+        timestamp = NOW - 50,
+        contentHash = "sig" .. player,
+    }
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+end
+
+local function eventFields(extra)
+    local f = {
+        raidName = "Onyxia's Lair", difficulty = "Normal", startTime = at(25, 20),
+        tankSlots = 2, healSlots = 8, dpsSlots = 30, description = "bring fire resist",
+    }
+    for k, v in pairs(extra or {}) do f[k] = v end
+    return f
+end
+
+---------------------------------------------------------------------------
+-- Tiny test runner (same style as run_comm_tests.lua)
+---------------------------------------------------------------------------
+
+local tests, passed, failed = {}, 0, 0
+local function test(name, fn) tests[#tests + 1] = { name = name, fn = fn } end
+
+local function eq(a, b, msg)
+    if a ~= b then
+        error((msg or "values differ") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2)
+    end
+end
+local function ok(v, msg) if not v then error(msg or "expected truthy", 2) end end
+
+---------------------------------------------------------------------------
+-- Core: local authoring
+---------------------------------------------------------------------------
+
+test("handlers are registered on our ADDON_LOADED only, exactly once", function()
+    local c = newEnv("Alice")
+    local registered = {}
+    c.env.CommuniRaid = { Comm = { RegisterHandler = function(t) registered[#registered + 1] = t end } }
+    c:load(CORE_PATH)
+    eq(#registered, 0, "registered before ADDON_LOADED")
+    c:fire("ADDON_LOADED", "SomeOtherAddon")
+    eq(#registered, 0, "registered on another addon's ADDON_LOADED")
+    c:fire("ADDON_LOADED", "CommuniRaid")
+    c:fire("ADDON_LOADED", "CommuniRaid")
+    eq(#registered, 2)
+    ok(c.env.CommuniRaidDB and c.env.CommuniRaidDB.events and c.env.CommuniRaidDB.signups, "DB not initialised")
+end)
+
+test("CreateEvent stores locally, forces leader = player, and broadcasts", function()
+    local a = newMockClient("Alice")
+    local id, sent = a.Core:CreateEvent(eventFields({ leader = "Mallory", eventId = "Mallory-1" }))
+    ok(id, "CreateEvent failed")
+    eq(sent, true)
+    ok(id:match("^Alice%-" .. NOW .. "%-%d+$"), "eventId format: " .. id)
+    local ev = a:db().events[id]
+    ok(ev, "event not stored")
+    eq(ev.leader, "Alice"); eq(ev.authorName, "Alice"); eq(ev.raidName, "Onyxia's Lair")
+    eq(ev.timestamp, NOW); eq(ev.recurring, false); eq(ev.contentHash, "hash0001")
+    eq(#a.broadcasts, 1)
+    local b = a.broadcasts[1]
+    eq(b.recordType, "RaidEvent"); eq(b.eventId, id); eq(b.leader, "Alice"); eq(b.tankSlots, 2)
+    eq(b.contentHash, nil, "Core must let Comm compute the hash")
+end)
+
+test("CreateEvent rejects invalid fields without storing or broadcasting", function()
+    local a = newMockClient("Alice")
+    for _, bad in ipairs({
+        eventFields({ raidName = "" }),
+        eventFields({ startTime = "tomorrow" }),
+        eventFields({ tankSlots = -1 }),
+        eventFields({ healSlots = 2.5 }),
+        eventFields({ dpsSlots = 41 }),
+        eventFields({ dpsSlots = false }),
+    }) do
+        local id, reason = a.Core:CreateEvent(bad)
+        eq(id, nil, "accepted invalid event")
+        ok(type(reason) == "string")
+    end
+    eq(next(a:db().events), nil)
+    eq(#a.broadcasts, 0)
+end)
+
+test("CreateEvent with no channel still stores the event locally", function()
+    local a = newMockClient("Alice")
+    a.commFail = "no channel"
+    local id, sent, err = a.Core:CreateEvent(eventFields())
+    ok(id); eq(sent, false); eq(err, "no channel")
+    ok(a:db().events[id])
+end)
+
+test("Signup stores + broadcasts; rejects unknown event and invalid role/status locally", function()
+    local a = newMockClient("Alice")
+    a:push("RaidEvent", remoteEvent("Carol"))
+    local id = remoteEvent("Carol").eventId
+
+    local okSign, sent = a.Core:Signup(id, "HEAL", "SIGNED_UP")
+    ok(okSign); eq(sent, true)
+    local s = a:db().signups[id].Alice
+    eq(s.role, "HEAL"); eq(s.status, "SIGNED_UP"); eq(s.player, "Alice"); eq(s.timestamp, NOW)
+    eq(#a.broadcasts, 1)
+    eq(a.broadcasts[1].recordType, "Signup"); eq(a.broadcasts[1].eventId, id)
+
+    local r1, e1 = a.Core:Signup("nope", "HEAL", "SIGNED_UP")
+    eq(r1, nil); eq(e1, "unknown event")
+    local r2 = a.Core:Signup(id, "HEALER", "SIGNED_UP")
+    eq(r2, nil, "invalid role accepted")
+    local r3 = a.Core:Signup(id, "HEAL", "MAYBE")
+    eq(r3, nil, "invalid status accepted")
+    eq(#a.broadcasts, 1)
+end)
+
+test("a quick second local Signup gets a newer timestamp and replaces the first", function()
+    local a = newMockClient("Alice")
+    a:push("RaidEvent", remoteEvent("Carol"))
+    local id = remoteEvent("Carol").eventId
+    assert(a.Core:Signup(id, "DPS", "SIGNED_UP"))
+    assert(a.Core:Signup(id, "DPS", "DECLINED")) -- same clock second
+    local s = a:db().signups[id].Alice
+    eq(s.status, "DECLINED"); eq(s.timestamp, NOW + 1)
+    eq(a.broadcasts[2].timestamp, NOW + 1)
+end)
+
+---------------------------------------------------------------------------
+-- Core: roster / slot counts
+---------------------------------------------------------------------------
+
+test("roster counts only SIGNED_UP as filled; tentative/declined listed separately", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol", { tankSlots = 1, healSlots = 2, dpsSlots = 3 }))
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK", timestamp = NOW - 40 }))
+    a:push("Signup", remoteSignup("Hal", id, { role = "HEAL", timestamp = NOW - 30 }))
+    a:push("Signup", remoteSignup("Dee", id, { role = "DPS", timestamp = NOW - 20 }))
+    a:push("Signup", remoteSignup("Dan", id, { role = "DPS", timestamp = NOW - 25 }))
+    a:push("Signup", remoteSignup("Tess", id, { role = "TANK", status = "TENTATIVE" }))
+    a:push("Signup", remoteSignup("Nope", id, { role = "HEAL", status = "DECLINED" }))
+
+    local r = a.Core:GetSignupsForEvent(id)
+    eq(r.event.eventId, id)
+    eq(r.roles.TANK.filled, 1); eq(r.roles.TANK.total, 1); eq(r.roles.TANK.full, true)
+    eq(r.roles.HEAL.filled, 1); eq(r.roles.HEAL.total, 2); eq(r.roles.HEAL.full, false)
+    eq(r.roles.DPS.filled, 2); eq(r.roles.DPS.total, 3); eq(r.roles.DPS.full, false)
+    eq(r.roles.DPS.players[1].player, "Dan", "players sorted by signup time")
+    eq(r.roles.DPS.players[2].player, "Dee")
+    eq(#r.tentative, 1); eq(r.tentative[1].player, "Tess")
+    eq(#r.declined, 1); eq(r.declined[1].player, "Nope")
+end)
+
+test("slot-full detection: full role refuses SIGNED_UP, allows tentative/other roles", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol", { tankSlots = 1, healSlots = 1, dpsSlots = 0 }))
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK" }))
+
+    ok(a.Core:IsRoleFull(id, "TANK", "Alice"))
+    ok(a.Core:IsRoleFull(id, "DPS", "Alice"), "0-slot role must be full")
+    ok(not a.Core:IsRoleFull(id, "HEAL", "Alice"))
+    ok(not a.Core:IsRoleFull(id, "TANK", "Tom"), "own slot must not block re-signup")
+
+    local r1, e1 = a.Core:Signup(id, "TANK", "SIGNED_UP")
+    eq(r1, nil); eq(e1, "role full")
+    ok(a.Core:Signup(id, "TANK", "TENTATIVE"), "tentative on a full role should be allowed")
+    ok(a.Core:Signup(id, "HEAL", "SIGNED_UP"))
+    eq(a.Core:GetSignupsForEvent(id).roles.HEAL.full, true)
+    ok(a.Core:Signup(id, "HEAL", "SIGNED_UP"), "re-sending own signup into own slot")
+end)
+
+test("signups that arrive before their event are kept and appear once it arrives", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK" }))
+    local before = a.Core:GetSignupsForEvent(id)
+    eq(before.event, nil); eq(before.roles.TANK.filled, 1); eq(before.roles.TANK.total, 0)
+    a:push("RaidEvent", remoteEvent("Carol"))
+    local after = a.Core:GetSignupsForEvent(id)
+    eq(after.roles.TANK.filled, 1); eq(after.roles.TANK.total, 2); eq(after.roles.TANK.full, false)
+end)
+
+---------------------------------------------------------------------------
+-- Core: network merge
+---------------------------------------------------------------------------
+
+test("last-write-wins: newer signup replaces, older is ignored", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("Signup", remoteSignup("Bob", id, { status = "SIGNED_UP", timestamp = 100 }))
+    a:push("Signup", remoteSignup("Bob", id, { status = "DECLINED", timestamp = 200 }))
+    eq(a:db().signups[id].Bob.status, "DECLINED")
+    a:push("Signup", remoteSignup("Bob", id, { status = "TENTATIVE", timestamp = 150 }))
+    eq(a:db().signups[id].Bob.status, "DECLINED", "stale update overwrote newer")
+    eq(a:db().signups[id].Bob.hopCount, nil, "hopCount must not be persisted")
+end)
+
+test("last-write-wins: equal timestamps converge on the same record in any order", function()
+    local x = remoteSignup("Bob", "Carol-1-1", { status = "SIGNED_UP", timestamp = 100, contentHash = "aaaa" })
+    local y = remoteSignup("Bob", "Carol-1-1", { status = "DECLINED", timestamp = 100, contentHash = "bbbb" })
+    local c1, c2 = newMockClient("C1"), newMockClient("C2")
+    c1:push("Signup", x); c1:push("Signup", y)
+    c2:push("Signup", y); c2:push("Signup", x)
+    eq(c1:db().signups["Carol-1-1"].Bob.status, "DECLINED")
+    eq(c2:db().signups["Carol-1-1"].Bob.status, "DECLINED")
+end)
+
+test("last-write-wins on RaidEvent updates from the leader", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol", { raidName = "MC", timestamp = 100 }))
+    a:push("RaidEvent", remoteEvent("Carol", { raidName = "BWL", timestamp = 300 }))
+    a:push("RaidEvent", remoteEvent("Carol", { raidName = "ZG", timestamp = 200 }))
+    eq(a:db().events[id].raidName, "BWL")
+end)
+
+test("RaidEvent hijack: another leader reusing an eventId is rejected", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol", { timestamp = 100 }))
+    -- Mallory signs as leader of a record carrying Carol's eventId.
+    a:push("RaidEvent", remoteEvent("Mallory", { eventId = id, raidName = "Pwned", timestamp = 999 }))
+    eq(a:db().events[id].leader, "Carol")
+    eq(a:db().events[id].raidName, "Molten Core")
+    -- And an eventId minted for someone else is refused even when it is new.
+    a:push("RaidEvent", remoteEvent("Mallory", { eventId = "Zed-1-1" }))
+    eq(a:db().events["Zed-1-1"], nil)
+    -- Author != leader (normally caught by Comm) is also refused by Core.
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-2-2", authorName = "Mallory" }))
+    eq(a:db().events["Carol-2-2"], nil)
+end)
+
+test("invalid incoming role/status/author is dropped and logged", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol"))
+    local calls = a:watch()
+    a:push("Signup", remoteSignup("Bob", id, { role = "HEALER" }))
+    a:push("Signup", remoteSignup("Bob", id, { role = 1 }))
+    a:push("Signup", remoteSignup("Bob", id, { status = "MAYBE" }))
+    a:push("Signup", remoteSignup("Bob", id, { status = "signed_up" }))
+    a:push("Signup", remoteSignup("Bob", id, { authorName = "Mallory" }))
+    a:push("Signup", remoteSignup("Bob", id, { player = "" , authorName = "" }))
+    eq(a:db().signups[id], nil, "invalid signup stored")
+    eq(#calls, 0, "OnChange fired for a rejected record")
+    eq(#a.log, 6, "each rejection should be logged")
+    ok(a.log[1]:find("invalid role"), a.log[1])
+    ok(a.log[3]:find("invalid status"), a.log[3])
+end)
+
+test("invalid incoming RaidEvent fields are dropped", function()
+    local a = newMockClient("Alice")
+    a:push("RaidEvent", remoteEvent("Carol", { tankSlots = -3 }))
+    a:push("RaidEvent", remoteEvent("Carol", { startTime = "soon" }))
+    a:push("RaidEvent", remoteEvent("Carol", { raidName = "" }))
+    a:push("RaidEvent", remoteEvent("Carol", { recurring = "yes" }))
+    eq(next(a:db().events), nil)
+end)
+
+---------------------------------------------------------------------------
+-- Core: queries
+---------------------------------------------------------------------------
+
+test("GetEventsForDay: [local midnight, next midnight), sorted by start", function()
+    local a = newMockClient("Alice")
+    local function ev(n, start)
+        a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-" .. n .. "-1", startTime = start, raidName = "E" .. n }))
+    end
+    ev(1, at(25, 21))
+    ev(2, at(25, 0))      -- exactly midnight: included
+    ev(3, at(26, 0))      -- next midnight: excluded
+    ev(4, at(24, 23, 59)) -- previous day
+    ev(5, at(25, 19, 30))
+    local day = a.Core:DayStart(at(25, 15))
+    eq(day, at(25, 0))
+    local list = a.Core:GetEventsForDay(day)
+    eq(#list, 3)
+    eq(list[1].raidName, "E2"); eq(list[2].raidName, "E5"); eq(list[3].raidName, "E1")
+    eq(#a.Core:GetEventsForDay(at(27, 0)), 0)
+end)
+
+test("GetUpcomingEvents: excludes started events, sorted, honours limit", function()
+    local a = newMockClient("Alice")
+    local starts = { at(24, 11), at(30, 20), at(24, 12), at(25, 20), at(27, 20) }
+    for i, s in ipairs(starts) do
+        a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-" .. i .. "-1", startTime = s }))
+    end
+    local all = a.Core:GetUpcomingEvents()
+    eq(#all, 4, "event that started an hour ago should be excluded")
+    eq(all[1].startTime, at(24, 12)); eq(all[2].startTime, at(25, 20))
+    eq(all[3].startTime, at(27, 20)); eq(all[4].startTime, at(30, 20))
+    local two = a.Core:GetUpcomingEvents(2)
+    eq(#two, 2); eq(two[2].startTime, at(25, 20))
+end)
+
+---------------------------------------------------------------------------
+-- Core: OnChange
+---------------------------------------------------------------------------
+
+test("OnChange fires for local and network mutations, not for stale/duplicate ones", function()
+    local a = newMockClient("Alice")
+    local calls = a:watch()
+    local id = a.Core:CreateEvent(eventFields())
+    eq(#calls, 1); eq(calls[1].kind, "RaidEvent"); eq(calls[1].record.eventId, id)
+
+    a.Core:Signup(id, "TANK", "TENTATIVE")
+    eq(#calls, 2); eq(calls[2].kind, "Signup"); eq(calls[2].record.player, "Alice")
+
+    a:push("RaidEvent", remoteEvent("Carol"))
+    eq(#calls, 3); eq(calls[3].kind, "RaidEvent"); eq(calls[3].record.leader, "Carol")
+
+    a:push("Signup", remoteSignup("Bob", id, { timestamp = 500 }))
+    eq(#calls, 4); eq(calls[4].kind, "Signup"); eq(calls[4].record.player, "Bob")
+
+    a:push("Signup", remoteSignup("Bob", id, { timestamp = 500 })) -- identical
+    a:push("Signup", remoteSignup("Bob", id, { timestamp = 400 })) -- stale
+    eq(#calls, 4, "no-op merges must not notify")
+end)
+
+test("a throwing OnChange subscriber does not block the others", function()
+    local a = newMockClient("Alice")
+    a.env.geterrorhandler = function() return function() end end
+    local n = 0
+    a.Core:OnChange(function() error("boom") end)
+    a.Core:OnChange(function() n = n + 1 end)
+    a:push("RaidEvent", remoteEvent("Carol"))
+    eq(n, 1)
+end)
+
+---------------------------------------------------------------------------
+-- UILogic
+---------------------------------------------------------------------------
+
+test("SignupButtonState: leader / none / choose / signedUp / tentative", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    eq(L.SignupButtonState(nil, "Alice").mode, "none")
+
+    local mine = a.Core:CreateEvent(eventFields())
+    eq(L.SignupButtonState(a.Core:GetSignupsForEvent(mine), "Alice").mode, "leader")
+
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol", { tankSlots = 1, healSlots = 2, dpsSlots = 0 }))
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK" }))
+    local s = L.SignupButtonState(a.Core:GetSignupsForEvent(id), "Alice")
+    eq(s.mode, "choose")
+    eq(s.roles.TANK.enabled, false, "full tank role enabled")
+    eq(s.roles.HEAL.enabled, true)
+    eq(s.roles.DPS.enabled, false, "0-slot role enabled")
+    eq(s.tentative, true); eq(s.decline, true); eq(s.myStatus, nil)
+    eq(L.RoleForStatusChange(s), "DPS")
+
+    assert(a.Core:Signup(id, "HEAL", "TENTATIVE"))
+    s = L.SignupButtonState(a.Core:GetSignupsForEvent(id), "Alice")
+    eq(s.mode, "choose"); eq(s.myStatus, "TENTATIVE"); eq(s.tentative, false); eq(s.decline, true)
+    eq(L.RoleForStatusChange(s), "HEAL")
+
+    assert(a.Core:Signup(id, "HEAL", "SIGNED_UP"))
+    s = L.SignupButtonState(a.Core:GetSignupsForEvent(id), "Alice")
+    eq(s.mode, "signedUp"); eq(s.myRole, "HEAL")
+    eq(s.roles.HEAL.enabled, false); eq(s.tentative, true); eq(s.decline, true)
+end)
+
+test("ParseDateTime accepts valid local dates and rejects bad ones", function()
+    local L = newMockClient("Alice").Logic
+    eq(L.ParseDateTime("2026-12-25", "20:30"), at(25, 20, 30))
+    eq(L.ParseDateTime(" 2026-12-5 ", "9:05"), at(5, 9, 5))
+    for _, bad in ipairs({
+        { "2026-02-31", "20:00" }, { "2026-13-01", "20:00" }, { "26-12-25", "20:00" },
+        { "2026/12/25", "20:00" }, { "2026-12-25", "24:00" }, { "2026-12-25", "20:60" },
+        { "2026-12-25", "8pm" }, { "", "" },
+    }) do
+        eq(L.ParseDateTime(bad[1], bad[2]), nil, "accepted " .. bad[1] .. " " .. bad[2])
+    end
+end)
+
+test("BuildEventFields validates the form and produces CreateEvent fields", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local form = {
+        raidName = "  Naxxramas ", difficulty = "Normal", date = "2026-12-28", time = "19:00",
+        tankSlots = "4", healSlots = "10", dpsSlots = "26", description = " gear check ", recurring = true,
+    }
+    local f = assert(L.BuildEventFields(form))
+    eq(f.raidName, "Naxxramas"); eq(f.startTime, at(28, 19)); eq(f.tankSlots, 4)
+    eq(f.healSlots, 10); eq(f.dpsSlots, 26); eq(f.description, "gear check"); eq(f.recurring, true)
+    ok(a.Core:CreateEvent(f), "form output rejected by CreateEvent")
+
+    for key, bad in pairs({ raidName = " ", date = "2026-02-30", tankSlots = "", healSlots = "41", dpsSlots = "x" }) do
+        local copy = {}
+        for k, v in pairs(form) do copy[k] = v end
+        copy[key] = bad
+        local res, err = L.BuildEventFields(copy)
+        eq(res, nil, "accepted bad " .. key)
+        ok(type(err) == "string")
+    end
+end)
+
+test("WeekDayStarts returns 7 consecutive local midnights starting today", function()
+    local L = newMockClient("Alice").Logic
+    local days = L.WeekDayStarts(NOW, 7)
+    eq(#days, 7)
+    for i = 1, 7 do eq(days[i], at(23 + i, 0), "day " .. i) end
+end)
+
+test("DefaultFormValues copies a template a week later", function()
+    local L = newMockClient("Alice").Logic
+    local v = L.DefaultFormValues(NOW, remoteEvent("Alice", { startTime = at(24, 20, 15), tankSlots = 3 }))
+    eq(v.date, "2026-12-31"); eq(v.time, "20:15"); eq(v.tankSlots, "3"); eq(v.raidName, "Molten Core")
+    local blank = L.DefaultFormValues(NOW)
+    eq(blank.date, "2026-12-25"); eq(blank.time, "20:00"); eq(blank.raidName, "")
+end)
+
+test("roster formatting helpers", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol"))
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK" }))
+    a:push("Signup", remoteSignup("Tess", id, { role = "HEAL", status = "TENTATIVE" }))
+    local r = a.Core:GetSignupsForEvent(id)
+    eq(a.Logic.FormatRoleCounts(r), "T 1/2  H 0/8  D 0/30")
+    eq(a.Logic.FormatEventCell(r.event, r), "20:00 Molten Core\nCarol\nT 1/2  H 0/8  D 0/30")
+    local text = table.concat(a.Logic.FormatRosterLines(r), "\n")
+    ok(text:find("Tank 1/2: Tom", 1, true), text)
+    ok(text:find("Tentative: Tess (H)", 1, true), text)
+end)
+
+---------------------------------------------------------------------------
+-- Integration with the real Comm.lua
+---------------------------------------------------------------------------
+
+-- Two clients in one guild; every SendAddonMessage is queued and flushed to all
+-- guild members, the sender included (GUILD echoes back).
+local function newGuild(names)
+    local queue, clients, clock = {}, {}, { now = NOW }
+    for _, name in ipairs(names) do
+        local c = newEnv(name, clock)
+        c.env.C_ChatInfo = {
+            RegisterAddonMessagePrefix = function() return true end,
+            SendAddonMessage = function(prefix, text, channel)
+                assert(#text <= 255)
+                queue[#queue + 1] = { prefix = prefix, text = text, channel = channel, from = name .. "-Forever" }
+            end,
+        }
+        c.env.C_Timer = { After = function() end }
+        c.env.IsInGuild = function() return true end
+        c.env.IsInRaid = function() return false end
+        c.env.IsInGroup = function() return false end
+        c:load(CORE_PATH)
+        c:load(COMM_PATH)
+        c:load(LOGIC_PATH)
+        c:fire("ADDON_LOADED", "CommuniRaid")
+        c.Core = c.env.CommuniRaid.Core
+        clients[name] = c
+    end
+    local function flush()
+        local n = 0
+        while #queue > 0 do
+            local m = table.remove(queue, 1)
+            for _, c in pairs(clients) do
+                c:fire("CHAT_MSG_ADDON", m.prefix, m.text, m.channel, m.from, c.name)
+            end
+            n = n + 1
+            assert(n < 1000, "message storm")
+        end
+    end
+    return clients, flush
+end
+
+test("integration: event + signup gossip between two real Comm clients", function()
+    local clients, flush = newGuild({ "Alice", "Bob" })
+    local alice, bob = clients.Alice, clients.Bob
+    local aliceCalls, bobCalls = {}, {}
+    alice.Core:OnChange(function(kind) aliceCalls[#aliceCalls + 1] = kind end)
+    bob.Core:OnChange(function(kind) bobCalls[#bobCalls + 1] = kind end)
+
+    local id, sent = alice.Core:CreateEvent(eventFields({ description = string.rep("long text ", 40) }))
+    ok(id); eq(sent, true)
+    flush()
+    local bobEv = bob.Core:GetEvent(id)
+    ok(bobEv, "Bob did not receive the event")
+    eq(bobEv.leader, "Alice"); eq(bobEv.raidName, "Onyxia's Lair")
+    eq(bobEv.contentHash, alice.Core:GetEvent(id).contentHash)
+    eq(#bobCalls, 1)
+
+    clients.Bob.env.CommuniRaid.Core:Signup(id, "TANK", "SIGNED_UP")
+    flush()
+    local roster = alice.Core:GetSignupsForEvent(id)
+    eq(roster.roles.TANK.filled, 1); eq(roster.roles.TANK.players[1].player, "Bob")
+    eq(aliceCalls[#aliceCalls], "Signup")
+    eq(#aliceCalls, 2, "Alice: own create + Bob's signup, no echo duplicates")
+end)
+
+test("integration: Comm-level spoofed Signup (author != player) is dropped by Core", function()
+    local clients, flush = newGuild({ "Alice", "Mallory" })
+    local id = clients.Alice.Core:CreateEvent(eventFields())
+    flush()
+    -- Mallory broadcasts a Signup claiming to be Bob.
+    clients.Mallory.env.CommuniRaid.Comm.Broadcast({
+        recordType = "Signup", eventId = id, player = "Bob", role = "TANK", status = "SIGNED_UP",
+    })
+    flush()
+    eq(clients.Alice.Core:GetSignupsForEvent(id).roles.TANK.filled, 0)
+end)
+
+---------------------------------------------------------------------------
+
+for _, t in ipairs(tests) do
+    local success, err = pcall(t.fn)
+    if success then
+        passed = passed + 1
+        print("PASS  " .. t.name)
+    else
+        failed = failed + 1
+        print("FAIL  " .. t.name .. "\n      " .. tostring(err))
+    end
+end
+print(string.format("\n%d passed, %d failed, %d total", passed, failed, #tests))
+os.exit(failed == 0 and 0 or 1)
