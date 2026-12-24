@@ -438,6 +438,23 @@ test("leader validation also applies to local Broadcast", function()
     eq(#mallory.sent, 0)
 end)
 
+test("self-published validation: PlayerProfile whose author is not the player is dropped", function()
+    local w = newWorld()
+    local bob = newClient(w, "Bob", { guild = "G" })
+    bob:listen("PlayerProfile")
+    local spoof = forgeRecord(bob, { recordType = "PlayerProfile", playerName = "Carol-Forever",
+        authorName = "Mallory-Forever", role = "TANK" })
+    deliver(bob, spoof, "Mallory-Forever")
+    eq(#bob.received, 0, "spoofed PlayerProfile delivered")
+    eq(#bob.sent, 0, "spoofed PlayerProfile relayed")
+    local genuine = forgeRecord(bob, { recordType = "PlayerProfile", playerName = "Carol-Forever",
+        authorName = "Carol-Forever", role = "TANK" })
+    deliver(bob, genuine)
+    eq(#bob.received, 1, "genuine PlayerProfile dropped")
+    local sentOk, reason = bob.Comm.Broadcast({ recordType = "PlayerProfile", playerName = "Carol-Forever" })
+    ok(not sentOk, "local Broadcast of someone else's profile allowed"); ok(reason:find("player"), reason)
+end)
+
 test("records missing required fields or with a forged contentHash are dropped", function()
     local w = newWorld()
     local bob = newClient(w, "Bob", { guild = "G" })

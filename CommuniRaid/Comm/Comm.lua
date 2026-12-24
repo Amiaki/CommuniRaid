@@ -175,7 +175,7 @@ end
 
 -- Per-recordType signer checks. Each returns true or false + reason.
 -- TODO later phases:
---   PlayerProfile / RaidProgress: authorName must equal the record's player field (self-published).
+--   RaidProgress: authorName must equal the record's player field (self-published).
 --   Signup: authorName must equal the signing player, and eventId must reference a known RaidEvent.
 --   Review: authorName must appear in the referenced event's roster/signups; one per
 --           (author, subject, eventId); local per-author rate limit.
@@ -183,6 +183,12 @@ local signerRules = {
     RaidEvent = function(record)
         if record.authorName ~= record.leader then
             return false, "RaidEvent author is not the leader"
+        end
+        return true
+    end,
+    PlayerProfile = function(record)
+        if record.authorName ~= record.playerName then
+            return false, "PlayerProfile author is not the player"
         end
         return true
     end,

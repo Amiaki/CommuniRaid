@@ -37,6 +37,8 @@ local function newEnv(name, clock)
         return f
     end
     env.UnitName = function(unit) if unit == "player" then return name end end
+    env.GetRealmName = function() return c.realm end
+    c.realm = "Forever"
     env.time = function(t)
         if t then return os.time(t) end
         return c.clock.now
@@ -138,6 +140,24 @@ local function remoteSignup(player, eventId, extra)
     return r
 end
 
+local function remoteProfile(name, extra)
+    local r = {
+        authorName = name,
+        playerName = name,
+        class = "Warrior",
+        spec = "Protection",
+        itemLevel = 60,
+        role = "TANK",
+        isMain = true,
+        availabilityNote = "Tue/Thu evenings",
+        lastSeen = NOW - 100,
+        timestamp = NOW - 100,
+        contentHash = "prof" .. name,
+    }
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+end
+
 local function eventFields(extra)
     local f = {
         raidName = "Onyxia's Lair", difficulty = "Normal", startTime = at(25, 20),
@@ -175,7 +195,8 @@ test("handlers are registered on our ADDON_LOADED only, exactly once", function(
     eq(#registered, 0, "registered on another addon's ADDON_LOADED")
     c:fire("ADDON_LOADED", "CommuniRaid")
     c:fire("ADDON_LOADED", "CommuniRaid")
-    eq(#registered, 2)
+    eq(#registered, 3)
+    eq(registered[3], "PlayerProfile")
     ok(c.env.CommuniRaidDB and c.env.CommuniRaidDB.events and c.env.CommuniRaidDB.signups, "DB not initialised")
 end)
 
@@ -555,6 +576,291 @@ test("roster formatting helpers", function()
 end)
 
 ---------------------------------------------------------------------------
+-- Core: PlayerProfile
+---------------------------------------------------------------------------
+
+test("PublishProfile stores under name-realm, stamps lastSeen, and broadcasts", function()
+    local a = newMockClient("Alice")
+    local name, sent = a.Core:PublishProfile({
+        class = "Priest", spec = "Holy", itemLevel = 62, role = "HEAL", isMain = false,
+        availabilityNote = "weekends", playerName = "Mallory-Forever",
+    })
+    eq(name, "Alice-Forever"); eq(sent, true)
+    eq(a.Core:GetPlayerFullName(), "Alice-Forever")
+    eq(a:db().profiles["Mallory-Forever"], nil, "fields.playerName must be ignored")
+    local p = a:db().profiles["Alice-Forever"]
+    ok(p, "profile not stored")
+    eq(p.playerName, "Alice-Forever"); eq(p.authorName, "Alice-Forever")
+    eq(p.class, "Priest"); eq(p.spec, "Holy"); eq(p.itemLevel, 62); eq(p.role, "HEAL")
+    eq(p.isMain, false); eq(p.availabilityNote, "weekends")
+    eq(p.lastSeen, NOW); eq(p.timestamp, NOW); eq(p.contentHash, "hash0001")
+    eq(#a.broadcasts, 1)
+    local b = a.broadcasts[1]
+    eq(b.recordType, "PlayerProfile"); eq(b.playerName, "Alice-Forever"); eq(b.authorName, "Alice-Forever")
+    eq(b.role, "HEAL"); eq(b.contentHash, nil, "Core must let Comm compute the hash")
+end)
+
+test("PublishProfile with no channel still stores; defaults fill a first publish", function()
+    local a = newMockClient("Alice")
+    a.commFail = "no channel"
+    local name, sent, err = a.Core:PublishProfile()
+    eq(name, "Alice-Forever"); eq(sent, false); eq(err, "no channel")
+    local p = a.Core:GetProfile("Alice-Forever")
+    eq(p.class, ""); eq(p.spec, ""); eq(p.itemLevel, 0); eq(p.role, "FLEX")
+    eq(p.isMain, true); eq(p.availabilityNote, "")
+end)
+
+test("repeated self-updates: last write wins, untouched fields are kept, lastSeen moves", function()
+    local a = newMockClient("Alice")
+    assert(a.Core:PublishProfile({ class = "Mage", spec = "Frost", itemLevel = 55, role = "DPS" }))
+    assert(a.Core:PublishProfile({ itemLevel = 58 })) -- same clock second
+    local p = a.Core:GetProfile("Alice-Forever")
+    eq(p.itemLevel, 58); eq(p.spec, "Frost"); eq(p.role, "DPS")
+    eq(p.timestamp, NOW + 1, "second publish must outrank the first")
+    eq(a.broadcasts[2].timestamp, NOW + 1); eq(a.broadcasts[2].spec, "Frost")
+
+    a.clock.now = NOW + 3600
+    assert(a.Core:PublishProfile({ role = "FLEX" }))
+    p = a.Core:GetProfile("Alice-Forever")
+    eq(p.role, "FLEX"); eq(p.itemLevel, 58); eq(p.timestamp, NOW + 3600); eq(p.lastSeen, NOW + 3600)
+    eq(#a.broadcasts, 3)
+end)
+
+test("PublishProfile clamps/ignores invalid input instead of erroring", function()
+    local a = newMockClient("Alice")
+    assert(a.Core:PublishProfile({ role = "TANK", itemLevel = 60, isMain = true }))
+    local name = a.Core:PublishProfile({
+        role = "HEALER",                         -- invalid: keep TANK
+        availabilityNote = string.rep("x", 150), -- truncated
+        spec = string.rep("s", 50),              -- truncated
+        itemLevel = 99999,                       -- clamped
+        isMain = "yes",                          -- not a boolean: keep true
+        class = 42,                              -- not a string: keep previous
+    })
+    eq(name, "Alice-Forever")
+    local p = a.Core:GetProfile(name)
+    eq(p.role, "TANK"); eq(#p.availabilityNote, 100); eq(#p.spec, a.Core.MAX_PROFILE_TEXT_LEN)
+    eq(p.itemLevel, a.Core.MAX_ITEM_LEVEL); eq(p.isMain, true); eq(p.class, "")
+    assert(a.Core:PublishProfile({ itemLevel = -5.5, role = "tank" }))
+    p = a.Core:GetProfile(name)
+    eq(p.itemLevel, 0); eq(p.role, "TANK", "lowercase role is not a valid role")
+    assert(a.Core:PublishProfile({ itemLevel = 61.7 }))
+    eq(a.Core:GetProfile(name).itemLevel, 61)
+end)
+
+test("note truncation never splits a UTF-8 character", function()
+    local a = newMockClient("Alice")
+    -- 99 ASCII bytes then a 2-byte char: cutting at 100 would leave half of it.
+    assert(a.Core:PublishProfile({ availabilityNote = string.rep("a", 99) .. "\195\169" .. "zz" }))
+    local note = a.Core:GetProfile("Alice-Forever").availabilityNote
+    eq(note, string.rep("a", 99))
+    assert(a.Core:PublishProfile({ availabilityNote = string.rep("a", 98) .. "\195\169" .. "zz" }))
+    eq(a.Core:GetProfile("Alice-Forever").availabilityNote, string.rep("a", 98) .. "\195\169")
+end)
+
+test("player name: realm spaces stripped, short name if realm unknown, existing realm kept", function()
+    local a = newMockClient("Alice")
+    a.realm = "Forever Classic"
+    eq(a.Core:GetPlayerFullName(), "Alice-ForeverClassic")
+    a.realm = nil
+    eq(a.Core:GetPlayerFullName(), "Alice")
+    a.env.UnitName = function() return "Alice", "Other Realm" end
+    eq(a.Core:GetPlayerFullName(), "Alice-OtherRealm")
+    a.env.UnitName = function() return "Alice-Somewhere" end
+    eq(a.Core:GetPlayerFullName(), "Alice-Somewhere")
+end)
+
+test("GetProfile: nil on cache miss, short names resolve on our own realm", function()
+    local a = newMockClient("Alice")
+    eq(a.Core:GetProfile("Bob-Forever"), nil)
+    eq(a.Core:GetProfile("Bob"), nil)
+    eq(a.Core:GetProfile(""), nil)
+    eq(a.Core:GetProfile(nil), nil)
+    a:push("PlayerProfile", remoteProfile("Bob-Forever"))
+    eq(a.Core:GetProfile("Bob-Forever").class, "Warrior")
+    eq(a.Core:GetProfile("Bob").class, "Warrior", "short name should resolve on own realm")
+    eq(a.Core:GetProfile("Bob-Elsewhere"), nil, "other realm must not match")
+    a:push("PlayerProfile", remoteProfile("Zed-Elsewhere"))
+    eq(a.Core:GetProfile("Zed"), nil, "short name must not match another realm")
+    eq(a.Core:GetProfile("Zed-Elsewhere").role, "TANK")
+end)
+
+test("PlayerProfile author mismatch: someone publishing under your name is rejected", function()
+    local a = newMockClient("Alice")
+    assert(a.Core:PublishProfile({ role = "HEAL", itemLevel = 60 }))
+    local calls = a:watch()
+    a:push("PlayerProfile", remoteProfile("Alice-Forever", {
+        authorName = "Mallory-Forever", role = "DPS", itemLevel = 1, timestamp = NOW + 999,
+    }))
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { authorName = "Mallory-Forever" }))
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { authorName = "Bob" })) -- short != full
+    local p = a.Core:GetProfile("Alice-Forever")
+    eq(p.role, "HEAL"); eq(p.itemLevel, 60); eq(p.authorName, "Alice-Forever")
+    eq(a.Core:GetProfile("Bob-Forever"), nil)
+    eq(#calls, 0, "OnChange fired for a rejected profile")
+    eq(#a.log, 3)
+    ok(a.log[1]:find("Mallory%-Forever is not Alice%-Forever"), a.log[1])
+end)
+
+test("incoming PlayerProfile: last-write-wins, hopCount not persisted, invalid fields dropped", function()
+    local a = newMockClient("Alice")
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { itemLevel = 50, timestamp = 100 }))
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { itemLevel = 60, timestamp = 300 }))
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { itemLevel = 55, timestamp = 200 }))
+    local p = a.Core:GetProfile("Bob-Forever")
+    eq(p.itemLevel, 60, "stale profile overwrote newer"); eq(p.hopCount, nil)
+
+    for _, bad in ipairs({
+        { role = "HEALER" }, { role = 1 }, { itemLevel = -1 }, { itemLevel = 60.5 }, { itemLevel = "60" },
+        { isMain = "yes" }, { availabilityNote = string.rep("x", 101) }, { class = string.rep("c", 33) },
+        { spec = false }, { lastSeen = "now" }, { playerName = "", authorName = "" },
+    }) do
+        bad.timestamp = 1000
+        bad.authorName = bad.authorName or "Carl-Forever"
+        bad.playerName = bad.playerName or "Carl-Forever"
+        a:push("PlayerProfile", remoteProfile("Carl-Forever", bad))
+    end
+    eq(a.Core:GetProfile("Carl-Forever"), nil, "invalid profile stored")
+    eq(#a.log, 11, "each rejection should be logged")
+    ok(a.log[1]:find("invalid role"), a.log[1])
+end)
+
+test("equal-timestamp profiles converge on the same record in any order", function()
+    local x = remoteProfile("Bob-Forever", { role = "TANK", timestamp = 100, contentHash = "aaaa" })
+    local y = remoteProfile("Bob-Forever", { role = "DPS", timestamp = 100, contentHash = "bbbb" })
+    local c1, c2 = newMockClient("C1"), newMockClient("C2")
+    c1:push("PlayerProfile", x); c1:push("PlayerProfile", y)
+    c2:push("PlayerProfile", y); c2:push("PlayerProfile", x)
+    eq(c1.Core:GetProfile("Bob-Forever").role, "DPS")
+    eq(c2.Core:GetProfile("Bob-Forever").role, "DPS")
+end)
+
+test("OnChange fires for local and network profile changes, not for stale ones", function()
+    local a = newMockClient("Alice")
+    local calls = a:watch()
+    a.Core:PublishProfile({ role = "DPS" })
+    eq(#calls, 1); eq(calls[1].kind, "PlayerProfile"); eq(calls[1].record.playerName, "Alice-Forever")
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { timestamp = 500 }))
+    eq(#calls, 2); eq(calls[2].kind, "PlayerProfile"); eq(calls[2].record.playerName, "Bob-Forever")
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { timestamp = 500 })) -- identical
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { timestamp = 400 })) -- stale
+    eq(#calls, 2, "no-op merges must not notify")
+end)
+
+---------------------------------------------------------------------------
+-- UILogic: profiles
+---------------------------------------------------------------------------
+
+test("BuildProfileFields validates the editor and its output is accepted by PublishProfile", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local form = { class = " Druid ", spec = "Feral ", itemLevel = " 63 ", role = "FLEX",
+                   isMain = nil, availabilityNote = "  most nights " }
+    local f = assert(L.BuildProfileFields(form))
+    eq(f.class, "Druid"); eq(f.spec, "Feral"); eq(f.itemLevel, 63); eq(f.role, "FLEX")
+    eq(f.isMain, false); eq(f.availabilityNote, "most nights")
+    assert(a.Core:PublishProfile(f))
+    local p = a.Core:GetProfile("Alice-Forever")
+    eq(p.class, "Druid"); eq(p.itemLevel, 63); eq(p.isMain, false); eq(p.availabilityNote, "most nights")
+
+    for key, bad in pairs({
+        itemLevel = "", role = "HEALER", class = string.rep("c", 33),
+        availabilityNote = string.rep("n", 101),
+    }) do
+        local copy = {}
+        for k, v in pairs(form) do copy[k] = v end
+        copy[key] = bad
+        local res, err = L.BuildProfileFields(copy)
+        eq(res, nil, "accepted bad " .. key)
+        ok(type(err) == "string")
+    end
+    for _, bad in ipairs({ "abc", "-1", "60.5", "1001" }) do
+        eq(L.ParseItemLevel(bad), nil, "accepted item level " .. bad)
+    end
+    eq(L.ParseItemLevel("0"), 0); eq(L.ParseItemLevel("1000"), 1000)
+end)
+
+test("ProfileFormValues: blanks with the client's class, or the stored profile", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local blank = L.ProfileFormValues(nil, "Rogue")
+    eq(blank.class, "Rogue"); eq(blank.itemLevel, ""); eq(blank.role, "FLEX"); eq(blank.isMain, true)
+    eq(L.ProfileFormValues(nil).class, "")
+    a:push("PlayerProfile", remoteProfile("Bob-Forever"))
+    local v = L.ProfileFormValues(a.Core:GetProfile("Bob"), "Rogue")
+    eq(v.class, "Warrior"); eq(v.itemLevel, "60"); eq(v.role, "TANK"); eq(v.availabilityNote, "Tue/Thu evenings")
+    ok(L.BuildProfileFields(v), "stored profile should round-trip through the editor")
+end)
+
+test("FormatProfileLines: no-data state and full profile", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local none = L.FormatProfileLines(a.Core:GetProfile("Bob"), "Bob", NOW)
+    eq(#none, 2); eq(none[1], "Bob"); eq(none[2], "No profile data yet.")
+
+    a:push("PlayerProfile", remoteProfile("Bob-Forever", { lastSeen = NOW - 2 * 86400 }))
+    local lines = L.FormatProfileLines(a.Core:GetProfile("Bob"), "Bob", NOW)
+    eq(lines[1], "Bob-Forever (main)")
+    eq(lines[2], "Protection Warrior - Tank")
+    eq(lines[3], "Item level: 60")
+    eq(lines[4], "Availability: Tue/Thu evenings")
+    eq(lines[5], "Last seen: 2 days ago")
+
+    a:push("PlayerProfile", remoteProfile("Cy-Forever", {
+        class = "", spec = "", itemLevel = 0, role = "FLEX", isMain = false, availabilityNote = "",
+    }))
+    lines = L.FormatProfileLines(a.Core:GetProfile("Cy"), "Cy", NOW)
+    eq(#lines, 4, "empty note should be omitted")
+    eq(lines[1], "Cy-Forever (alt)"); eq(lines[2], "Unknown class - Flex"); eq(lines[3], "Item level: ?")
+end)
+
+test("FormatAgo buckets", function()
+    local L = newMockClient("Alice").Logic
+    eq(L.FormatAgo(NOW, NOW), "just now")
+    eq(L.FormatAgo(NOW + 30, NOW), "just now", "future timestamps (clock skew) clamp to now")
+    eq(L.FormatAgo(NOW - 59, NOW), "just now")
+    eq(L.FormatAgo(NOW - 300, NOW), "5 min ago")
+    eq(L.FormatAgo(NOW - 3 * 3600, NOW), "3 h ago")
+    eq(L.FormatAgo(NOW - 86400, NOW), "1 day ago")
+    eq(L.FormatAgo(NOW - 10 * 86400, NOW), "10 days ago")
+end)
+
+test("ParseSlashCommand", function()
+    local L = newMockClient("Alice").Logic
+    eq(L.ParseSlashCommand(""), "toggle")
+    eq(L.ParseSlashCommand("   "), "toggle")
+    local cmd, arg = L.ParseSlashCommand("profile")
+    eq(cmd, "profile"); eq(arg, nil)
+    cmd, arg = L.ParseSlashCommand("  PROFILE   Bob-Forever ")
+    eq(cmd, "profile"); eq(arg, "Bob-Forever")
+    cmd = L.ParseSlashCommand("help")
+    eq(cmd, "help")
+end)
+
+test("RosterPlayers lists everyone in display order; Page slices and clamps", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol"))
+    a:push("Signup", remoteSignup("Dee", id, { role = "DPS", timestamp = NOW - 30 }))
+    a:push("Signup", remoteSignup("Tom", id, { role = "TANK", timestamp = NOW - 20 }))
+    a:push("Signup", remoteSignup("Nope", id, { role = "HEAL", status = "DECLINED" }))
+    a:push("Signup", remoteSignup("Tess", id, { role = "HEAL", status = "TENTATIVE" }))
+    local list = a.Logic.RosterPlayers(a.Core:GetSignupsForEvent(id))
+    eq(#list, 4)
+    eq(list[1].player, "Tom"); eq(list[2].player, "Dee"); eq(list[3].player, "Tess"); eq(list[4].player, "Nope")
+    eq(list[3].status, "TENTATIVE"); eq(list[3].role, "HEAL")
+
+    local items, page, count = a.Logic.Page(list, 2, 3)
+    eq(page, 2); eq(count, 2); eq(#items, 1); eq(items[1].player, "Nope")
+    items, page = a.Logic.Page(list, 9, 3)
+    eq(page, 2, "page past the end clamps to last")
+    items, page = a.Logic.Page(list, 0, 3)
+    eq(page, 1); eq(#items, 3)
+    items, page, count = a.Logic.Page({}, 1, 12)
+    eq(#items, 0); eq(page, 1); eq(count, 1)
+end)
+
+---------------------------------------------------------------------------
 -- Integration with the real Comm.lua
 ---------------------------------------------------------------------------
 
@@ -630,6 +936,37 @@ test("integration: Comm-level spoofed Signup (author != player) is dropped by Co
     })
     flush()
     eq(clients.Alice.Core:GetSignupsForEvent(id).roles.TANK.filled, 0)
+end)
+
+test("integration: profile gossip between real Comm clients; spoofed profile is refused", function()
+    local clients, flush = newGuild({ "Alice", "Bob", "Mallory" })
+    local alice, bob = clients.Alice, clients.Bob
+    local bobCalls = {}
+    bob.Core:OnChange(function(kind, r) bobCalls[#bobCalls + 1] = kind .. ":" .. r.playerName end)
+
+    local name, sent = alice.Core:PublishProfile({ class = "Paladin", role = "HEAL", itemLevel = 61 })
+    eq(name, "Alice-Forever"); eq(sent, true)
+    flush()
+    local seen = bob.Core:GetProfile("Alice")
+    ok(seen, "Bob did not receive Alice's profile")
+    eq(seen.class, "Paladin"); eq(seen.itemLevel, 61)
+    eq(seen.contentHash, alice.Core:GetProfile("Alice-Forever").contentHash)
+    eq(#bobCalls, 1); eq(bobCalls[1], "PlayerProfile:Alice-Forever")
+
+    -- Mallory tries to overwrite Alice's profile, both claiming to be Alice and honestly.
+    local mComm = clients.Mallory.env.CommuniRaid.Comm
+    local okSpoof = mComm.Broadcast({ recordType = "PlayerProfile", playerName = "Alice-Forever",
+        authorName = "Mallory-Forever", class = "Rogue", spec = "", itemLevel = 1, role = "DPS",
+        isMain = true, availabilityNote = "", lastSeen = NOW, timestamp = NOW + 999 })
+    eq(okSpoof, false, "Comm let Mallory sign as someone else")
+    flush()
+    eq(bob.Core:GetProfile("Alice").class, "Paladin")
+
+    alice.clock.now = NOW + 60
+    assert(alice.Core:PublishProfile({ itemLevel = 63 }))
+    flush()
+    eq(bob.Core:GetProfile("Alice").itemLevel, 63); eq(bob.Core:GetProfile("Alice").class, "Paladin")
+    eq(#bobCalls, 2)
 end)
 
 ---------------------------------------------------------------------------

@@ -1,9 +1,11 @@
 -- CommuniRaid UI.lua
 -- Main frame: 7-day calendar, roster detail + signup buttons, and the leader's
--- Create Event form. Hand-rolled CreateFrame widgets, no libraries.
+-- Create Event form. A separate Profile frame edits the player's own profile
+-- or shows someone else's cached one. Hand-rolled CreateFrame widgets, no
+-- libraries.
 -- Decisions about what to show live in UILogic.lua so they can be tested
 -- outside the client; this file only builds and fills widgets.
--- Later phases add Profiles / Progress / Reviews tabs.
+-- Later phases add Progress / Reviews tabs.
 
 CommuniRaid = CommuniRaid or {}
 local UI = {}
@@ -18,6 +20,9 @@ local COL_W, COL_GAP = 106, 4
 local CELL_H, CELL_GAP = 44, 2
 local CELLS_PER_DAY = 4
 local DETAIL_TOP = -300
+local ROSTER_TEXT_H = 150
+local PLAYER_COLS, PLAYER_ROWS = 3, 4
+local PLAYER_W, PLAYER_H = 124, 20
 
 local main            -- created lazily on first toggle
 local columns = {}    -- [i] = { header, cells = {button...}, more }
@@ -25,6 +30,11 @@ local selectedEventId
 local newEventMode = false
 local formFilledFor   -- eventId (or "new") the form was last populated for
 local actionState     -- last Logic.SignupButtonState result
+local playersPage = 1 -- page of the roster's player buttons
+
+local profileFrame    -- created lazily
+local profileMode     -- "edit", or the name of the player being viewed
+local profileRole     -- role currently picked in the editor
 
 local function say(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99CommuniRaid|r: " .. msg)
@@ -148,9 +158,33 @@ local function refreshActions(state)
     a:Show()
 end
 
+local STATUS_COLOR = { SIGNED_UP = { 1, 1, 1 }, TENTATIVE = { 1, 0.82, 0 }, DECLINED = { 0.5, 0.5, 0.5 } }
+
+local function refreshPlayers(roster)
+    local p = main.players
+    local items, page, pageCount = Logic.Page(Logic.RosterPlayers(roster), playersPage, #p.buttons)
+    playersPage = page
+    for i, b in ipairs(p.buttons) do
+        local item = items[i]
+        b.player = item and item.player
+        if item then
+            b.text:SetText(item.player .. " (" .. Logic.ROLE_SHORT[item.role] .. ")")
+            b.text:SetTextColor(unpack(STATUS_COLOR[item.status]))
+            b:Show()
+        else
+            b:Hide()
+        end
+    end
+    p.pageText:SetText(pageCount > 1 and (page .. "/" .. pageCount) or "")
+    p.prev:SetShown(pageCount > 1)
+    p.next:SetShown(pageCount > 1)
+    p:Show()
+end
+
 local function refreshDetail()
     if newEventMode then
         main.roster:SetText("New event. You will be its leader.")
+        main.players:Hide()
         showForm(nil, "new")
         return
     end
@@ -159,12 +193,14 @@ local function refreshDetail()
     if not (roster and roster.event) then
         selectedEventId = nil
         main.roster:SetText("Select an event above, or click New Event.")
+        main.players:Hide()
         main.actions:Hide()
         main.form:Hide()
         return
     end
 
     main.roster:SetText(table.concat(Logic.FormatRosterLines(roster), "\n"))
+    refreshPlayers(roster)
     actionState = Logic.SignupButtonState(roster, UnitName("player"))
     if actionState.mode == "leader" then
         showForm(roster.event, selectedEventId)
@@ -189,6 +225,7 @@ UI.Refresh = Refresh
 local function selectEvent(eventId)
     selectedEventId = eventId
     newEventMode = false
+    playersPage = 1
     Refresh()
 end
 
@@ -367,6 +404,242 @@ local function buildForm(parent)
     return f
 end
 
+local function showProfileTooltip(owner, name)
+    local lines = Logic.FormatProfileLines(Core:GetProfile(name), name, time())
+    GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+    GameTooltip:SetText(lines[1])
+    for i = 2, #lines do
+        GameTooltip:AddLine(lines[i], 0.9, 0.9, 0.9, true)
+    end
+    GameTooltip:Show()
+end
+
+-- Roster players as buttons under the roster text: hover for the cached
+-- profile, click to open it in the Profile frame.
+local function buildPlayers(parent)
+    local top = DETAIL_TOP - ROSTER_TEXT_H - 4
+    local p = CreateFrame("Frame", nil, parent)
+    p:SetPoint("TOPLEFT", parent, "TOPLEFT", 14, top)
+    p:SetSize(PLAYER_COLS * PLAYER_W, 18 + PLAYER_ROWS * PLAYER_H)
+
+    local heading = label(p, "Players (hover for profile, click to open):", "GameFontNormalSmall")
+    heading:SetPoint("TOPLEFT", 0, 0)
+    p.prev = button(p, "<", 22, 16)
+    p.next = button(p, ">", 22, 16)
+    p.next:SetPoint("TOPRIGHT", 0, 0)
+    p.pageText = label(p, "", "GameFontHighlightSmall")
+    p.pageText:SetPoint("RIGHT", p.next, "LEFT", -4, 0)
+    p.prev:SetPoint("RIGHT", p.pageText, "LEFT", -4, 0)
+    p.prev:SetScript("OnClick", function() playersPage = playersPage - 1; Refresh() end)
+    p.next:SetScript("OnClick", function() playersPage = playersPage + 1; Refresh() end)
+
+    p.buttons = {}
+    for i = 1, PLAYER_COLS * PLAYER_ROWS do
+        local col, row = (i - 1) % PLAYER_COLS, math.floor((i - 1) / PLAYER_COLS)
+        local b = CreateFrame("Button", nil, p)
+        b:SetSize(PLAYER_W - 4, PLAYER_H - 2)
+        b:SetPoint("TOPLEFT", col * PLAYER_W, -18 - row * PLAYER_H)
+        b:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("LEFT", 3, 0)
+        b.text:SetPoint("RIGHT", -3, 0)
+        b.text:SetJustifyH("LEFT")
+        b:SetScript("OnEnter", function(self)
+            if self.player then showProfileTooltip(self, self.player) end
+        end)
+        b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        b:SetScript("OnClick", function(self)
+            if self.player then UI.ShowProfile(self.player) end
+        end)
+        b:Hide()
+        p.buttons[i] = b
+    end
+    p:Hide()
+    return p
+end
+
+---------------------------------------------------------------------------
+-- Profile frame
+---------------------------------------------------------------------------
+
+local function setProfileTitle(text)
+    if profileFrame.TitleText then
+        profileFrame.TitleText:SetText(text)
+    else
+        profileFrame.title:SetText(text)
+    end
+end
+
+local function selectProfileRole(role)
+    profileRole = role
+    for r, b in pairs(profileFrame.edit.roleButtons) do
+        if r == role then b:LockHighlight() else b:UnlockHighlight() end
+    end
+end
+
+local function refreshProfileView()
+    if not (profileFrame and profileFrame:IsShown()) or profileMode == "edit" then
+        return
+    end
+    local lines = Logic.FormatProfileLines(Core:GetProfile(profileMode), profileMode, time())
+    profileFrame.view:SetText(table.concat(lines, "\n"))
+end
+
+local function readProfileForm()
+    local e = profileFrame.edit
+    return {
+        class = e.class:GetText(),
+        spec = e.spec:GetText(),
+        itemLevel = e.itemLevel:GetText(),
+        role = profileRole,
+        isMain = e.isMain:GetChecked() and true or false,
+        availabilityNote = e.note:GetText(),
+    }
+end
+
+local function doSaveProfile()
+    local e = profileFrame.edit
+    local fields, err = Logic.BuildProfileFields(readProfileForm())
+    if not fields then
+        e.error:SetText(err)
+        return
+    end
+    local name, sentOrReason = Core:PublishProfile(fields)
+    if not name then
+        e.error:SetText(tostring(sentOrReason))
+        return
+    end
+    if not sentOrReason then
+        say("profile saved locally; not broadcast (no guild/group channel).")
+    end
+    UI.ShowProfile(name)
+end
+
+local function buildProfileEditor(parent)
+    local e = CreateFrame("Frame", nil, parent)
+    e:SetPoint("TOPLEFT", 14, -34)
+    e:SetSize(330, 250)
+    local LX = 80
+
+    local function row(y, text)
+        local l = label(e, text)
+        l:SetPoint("TOPLEFT", 0, y - 4)
+    end
+
+    row(0, "Class")
+    e.class = editBox(e, 160)
+    e.class:SetMaxLetters(Core.MAX_PROFILE_TEXT_LEN)
+    e.class:SetPoint("TOPLEFT", LX, 0)
+
+    row(-26, "Spec")
+    e.spec = editBox(e, 160)
+    e.spec:SetMaxLetters(Core.MAX_PROFILE_TEXT_LEN)
+    e.spec:SetPoint("TOPLEFT", LX, -26)
+
+    row(-52, "Item level")
+    e.itemLevel = editBox(e, 50, true)
+    e.itemLevel:SetMaxLetters(#tostring(Core.MAX_ITEM_LEVEL))
+    e.itemLevel:SetPoint("TOPLEFT", LX, -52)
+
+    row(-80, "Role")
+    e.roleButtons = {}
+    for i, role in ipairs(Core.PROFILE_ROLES) do
+        local b = button(e, Logic.ROLE_LABEL[role], 58)
+        b:SetPoint("TOPLEFT", LX - 6 + (i - 1) * 62, -78)
+        b:SetScript("OnClick", function() selectProfileRole(role) end)
+        e.roleButtons[role] = b
+    end
+
+    e.isMain = CreateFrame("CheckButton", nil, e, "UICheckButtonTemplate")
+    e.isMain:SetSize(24, 24)
+    e.isMain:SetPoint("TOPLEFT", LX - 6, -104)
+    local ml = label(e, "Main character (unchecked = alt)")
+    ml:SetPoint("LEFT", e.isMain, "RIGHT", 2, 0)
+
+    row(-134, "Availability")
+    e.note = editBox(e, 240)
+    e.note:SetMaxLetters(Core.MAX_NOTE_LEN)
+    e.note:SetPoint("TOPLEFT", LX, -134)
+
+    e.save = button(e, "Save + Share", 110)
+    e.save:SetPoint("TOPLEFT", LX - 6, -164)
+    e.save:SetScript("OnClick", doSaveProfile)
+
+    e.error = label(e, "", "GameFontRedSmall")
+    e.error:SetPoint("TOPLEFT", 0, -194)
+    e.error:SetWidth(330)
+    e.error:SetJustifyH("LEFT")
+    return e
+end
+
+local function buildProfileFrame()
+    local ok, frame = pcall(CreateFrame, "Frame", "CommuniRaidProfileFrame", UIParent, "BasicFrameTemplateWithInset")
+    if not ok then
+        frame = CreateFrame("Frame", "CommuniRaidProfileFrame", UIParent)
+        local bg = frame:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        setColor(bg, 0, 0, 0, 0.85)
+        frame.title = label(frame, "", "GameFontNormal")
+        frame.title:SetPoint("TOP", 0, -6)
+    end
+    profileFrame = frame
+    frame:SetSize(360, 270)
+    frame:SetPoint("CENTER", 0, 40)
+    frame:SetFrameStrata("DIALOG")
+    frame:SetToplevel(true) -- in front of the main frame when both are open
+    frame:SetFrameLevel(20)
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+    frame:Hide()
+    tinsert(UISpecialFrames, "CommuniRaidProfileFrame")
+
+    frame.view = label(frame, "", "GameFontHighlight")
+    frame.view:SetPoint("TOPLEFT", 14, -34)
+    frame.view:SetSize(330, 220)
+    frame.view:SetJustifyH("LEFT")
+    frame.view:SetJustifyV("TOP")
+
+    frame.edit = buildProfileEditor(frame)
+end
+
+-- Editor for the current player's own profile.
+function UI.ShowProfileEditor()
+    if not profileFrame then
+        buildProfileFrame()
+    end
+    profileMode = "edit"
+    local values = Logic.ProfileFormValues(Core:GetProfile(Core:GetPlayerFullName()),
+        UnitClass and (UnitClass("player")))
+    local e = profileFrame.edit
+    e.class:SetText(values.class)
+    e.spec:SetText(values.spec)
+    e.itemLevel:SetText(values.itemLevel)
+    e.isMain:SetChecked(values.isMain)
+    e.note:SetText(values.availabilityNote)
+    e.error:SetText("")
+    selectProfileRole(values.role)
+    setProfileTitle("My Profile")
+    profileFrame.view:Hide()
+    e:Show()
+    profileFrame:Show()
+end
+
+-- Read-only view of the cached profile for name ("No profile data yet" if none).
+function UI.ShowProfile(name)
+    if not profileFrame then
+        buildProfileFrame()
+    end
+    profileMode = name
+    setProfileTitle("Profile - " .. name)
+    profileFrame.edit:Hide()
+    profileFrame.view:Show()
+    profileFrame:Show()
+    refreshProfileView()
+end
+
 local function build()
     local ok, frame = pcall(CreateFrame, "Frame", "CommuniRaidMainFrame", UIParent, "BasicFrameTemplateWithInset")
     if not ok then
@@ -404,15 +677,19 @@ local function build()
     end)
     local note = label(main, "Times are shown in your local clock.", "GameFontDisableSmall")
     note:SetPoint("LEFT", new, "RIGHT", 12, 0)
+    local myProfile = button(main, "My Profile", 100)
+    myProfile:SetPoint("TOPRIGHT", -12, -30)
+    myProfile:SetScript("OnClick", UI.ShowProfileEditor)
 
     buildWeek(main)
 
     main.roster = label(main, "", "GameFontHighlightSmall")
     main.roster:SetPoint("TOPLEFT", main, "TOPLEFT", 14, DETAIL_TOP)
-    main.roster:SetSize(380, FRAME_H + DETAIL_TOP - 16)
+    main.roster:SetSize(380, ROSTER_TEXT_H)
     main.roster:SetJustifyH("LEFT")
     main.roster:SetJustifyV("TOP")
 
+    main.players = buildPlayers(main)
     main.actions = buildActions(main)
     main.form = buildForm(main)
 end
@@ -428,10 +705,26 @@ function UI.Toggle()
     end
 end
 
-Core:OnChange(function()
+Core:OnChange(function(kind)
     Refresh()
+    if kind == "PlayerProfile" then
+        refreshProfileView()
+    end
 end)
 
 SLASH_COMMUNIRAID1 = "/craid"
 SLASH_COMMUNIRAID2 = "/communiraid"
-SlashCmdList["COMMUNIRAID"] = UI.Toggle
+SlashCmdList["COMMUNIRAID"] = function(msg)
+    local cmd, arg = Logic.ParseSlashCommand(msg)
+    if cmd == "toggle" then
+        UI.Toggle()
+    elseif cmd == "profile" then
+        if arg then
+            UI.ShowProfile(arg)
+        else
+            UI.ShowProfileEditor()
+        end
+    else
+        say("usage: /craid (calendar), /craid profile (edit yours), /craid profile <name> (view)")
+    end
+end

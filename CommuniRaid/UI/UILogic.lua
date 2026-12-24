@@ -6,10 +6,11 @@ CommuniRaid = CommuniRaid or {}
 local Logic = {}
 CommuniRaid.UILogic = Logic
 
-local ROLE_LABEL = { TANK = "Tank", HEAL = "Heal", DPS = "DPS" }
-local ROLE_SHORT = { TANK = "T", HEAL = "H", DPS = "D" }
+local ROLE_LABEL = { TANK = "Tank", HEAL = "Heal", DPS = "DPS", FLEX = "Flex" }
+local ROLE_SHORT = { TANK = "T", HEAL = "H", DPS = "D", FLEX = "F" }
 local STATUS_LABEL = { SIGNED_UP = "signed up", TENTATIVE = "tentative", DECLINED = "declined" }
 Logic.ROLE_LABEL = ROLE_LABEL
+Logic.ROLE_SHORT = ROLE_SHORT
 Logic.STATUS_LABEL = STATUS_LABEL
 
 -- Local-midnight epochs for `count` consecutive days starting with the day of `now`.
@@ -211,5 +212,135 @@ function Logic.FormatRosterLines(roster)
             lines[#lines + 1] = group[1] .. ": " .. table.concat(names, ", ")
         end
     end
+    return lines
+end
+
+-- Everyone on an event's roster in display order (SIGNED_UP by role, then
+-- tentative, then declined): { { player, role, status }... }.
+function Logic.RosterPlayers(roster)
+    local out = {}
+    local function add(s)
+        out[#out + 1] = { player = s.player, role = s.role, status = s.status }
+    end
+    for _, role in ipairs(CommuniRaid.Core.ROLES) do
+        for _, s in ipairs(roster.roles[role].players) do add(s) end
+    end
+    for _, s in ipairs(roster.tentative) do add(s) end
+    for _, s in ipairs(roster.declined) do add(s) end
+    return out
+end
+
+-- Items of `list` on 1-based `page`, with the page clamped into range.
+-- Returns items, page, pageCount (pageCount is at least 1).
+function Logic.Page(list, page, perPage)
+    local pageCount = math.max(1, math.ceil(#list / perPage))
+    page = math.max(1, math.min(page or 1, pageCount))
+    local items = {}
+    for i = (page - 1) * perPage + 1, math.min(#list, page * perPage) do
+        items[#items + 1] = list[i]
+    end
+    return items, page, pageCount
+end
+
+---------------------------------------------------------------------------
+-- Profiles
+---------------------------------------------------------------------------
+
+-- "/craid", "/craid profile", "/craid profile Bob" -> command, argument.
+function Logic.ParseSlashCommand(msg)
+    local cmd, rest = trim(msg):match("^(%S*)%s*(.-)$")
+    cmd = cmd:lower()
+    if cmd == "" then
+        return "toggle"
+    end
+    return cmd, rest ~= "" and rest or nil
+end
+
+function Logic.ParseItemLevel(s)
+    local n = tonumber(trim(s))
+    if not n or n ~= math.floor(n) or n < 0 or n > CommuniRaid.Core.MAX_ITEM_LEVEL then
+        return nil
+    end
+    return n
+end
+
+-- Turn the profile editor's raw values into Core:PublishProfile fields.
+-- form = { class, spec, itemLevel, availabilityNote (strings), role, isMain (bool) }
+-- Returns fields, or nil + reason. Stricter than Core, which silently clamps,
+-- so the player sees why their input was not taken as typed.
+function Logic.BuildProfileFields(form)
+    local Core = CommuniRaid.Core
+    local itemLevel = Logic.ParseItemLevel(form.itemLevel)
+    if not itemLevel then
+        return nil, "item level must be a whole number 0-" .. Core.MAX_ITEM_LEVEL
+    end
+    if not Core.VALID_PROFILE_ROLES[form.role] then
+        return nil, "pick a role"
+    end
+    local fields = {
+        class = trim(form.class),
+        spec = trim(form.spec),
+        itemLevel = itemLevel,
+        role = form.role,
+        isMain = form.isMain and true or false,
+        availabilityNote = trim(form.availabilityNote),
+    }
+    for _, key in ipairs({ "class", "spec" }) do
+        if #fields[key] > Core.MAX_PROFILE_TEXT_LEN then
+            return nil, key .. " is limited to " .. Core.MAX_PROFILE_TEXT_LEN .. " characters"
+        end
+    end
+    if #fields.availabilityNote > Core.MAX_NOTE_LEN then
+        return nil, "availability note is limited to " .. Core.MAX_NOTE_LEN .. " characters"
+    end
+    return fields
+end
+
+-- Editor contents: the player's current profile, or blanks with `defaultClass`
+-- (the client's own class name) filled in.
+function Logic.ProfileFormValues(profile, defaultClass)
+    if not profile then
+        return { class = defaultClass or "", spec = "", itemLevel = "", role = "FLEX",
+                 isMain = true, availabilityNote = "" }
+    end
+    return {
+        class = profile.class,
+        spec = profile.spec,
+        itemLevel = tostring(profile.itemLevel),
+        role = profile.role,
+        isMain = profile.isMain,
+        availabilityNote = profile.availabilityNote,
+    }
+end
+
+-- "just now", "5 min ago", "3 h ago", "2 days ago".
+function Logic.FormatAgo(ts, now)
+    local d = math.max(0, now - ts)
+    if d < 60 then
+        return "just now"
+    elseif d < 3600 then
+        return math.floor(d / 60) .. " min ago"
+    elseif d < 86400 then
+        return math.floor(d / 3600) .. " h ago"
+    end
+    local days = math.floor(d / 86400)
+    return days .. (days == 1 and " day ago" or " days ago")
+end
+
+-- Profile viewer / tooltip text; the first line is the player's name.
+function Logic.FormatProfileLines(profile, name, now)
+    if not profile then
+        return { name, "No profile data yet." }
+    end
+    local classSpec = profile.spec ~= "" and (profile.spec .. " " .. profile.class) or profile.class
+    local lines = {
+        profile.playerName .. (profile.isMain and " (main)" or " (alt)"),
+        (classSpec ~= "" and classSpec or "Unknown class") .. " - " .. ROLE_LABEL[profile.role],
+        "Item level: " .. (profile.itemLevel > 0 and profile.itemLevel or "?"),
+    }
+    if profile.availabilityNote ~= "" then
+        lines[#lines + 1] = "Availability: " .. profile.availabilityNote
+    end
+    lines[#lines + 1] = "Last seen: " .. Logic.FormatAgo(profile.lastSeen, now)
     return lines
 end

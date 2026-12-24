@@ -1,6 +1,6 @@
 -- CommuniRaid Core.lua
 -- Addon lifecycle, SavedVariables schema/versioning + migration, and the
--- RaidEvent / Signup data layer. See DESIGN.md for data model.
+-- RaidEvent / Signup / PlayerProfile data layer. See DESIGN.md for data model.
 
 CommuniRaid = CommuniRaid or {}
 CommuniRaid.SCHEMA_VERSION = 1
@@ -12,12 +12,22 @@ local VALID_ROLES = { TANK = true, HEAL = true, DPS = true }
 local VALID_STATUSES = { SIGNED_UP = true, TENTATIVE = true, DECLINED = true }
 local ROLE_SLOT_FIELD = { TANK = "tankSlots", HEAL = "healSlots", DPS = "dpsSlots" }
 local MAX_SLOTS = 40
+-- PlayerProfile roles are a preference, so FLEX is allowed on top of the signup roles.
+local VALID_PROFILE_ROLES = { TANK = true, HEAL = true, DPS = true, FLEX = true }
+local MAX_NOTE_LEN = 100        -- availabilityNote, in bytes
+local MAX_PROFILE_TEXT_LEN = 32 -- class, spec
+local MAX_ITEM_LEVEL = 1000
 
 Core.ROLES = { "TANK", "HEAL", "DPS" }
 Core.VALID_ROLES = VALID_ROLES
 Core.VALID_STATUSES = VALID_STATUSES
 Core.ROLE_SLOT_FIELD = ROLE_SLOT_FIELD
 Core.MAX_SLOTS = MAX_SLOTS
+Core.PROFILE_ROLES = { "TANK", "HEAL", "DPS", "FLEX" }
+Core.VALID_PROFILE_ROLES = VALID_PROFILE_ROLES
+Core.MAX_NOTE_LEN = MAX_NOTE_LEN
+Core.MAX_PROFILE_TEXT_LEN = MAX_PROFILE_TEXT_LEN
+Core.MAX_ITEM_LEVEL = MAX_ITEM_LEVEL
 
 local function log(msg)
     msg = "|cff33ff99CommuniRaid|r: " .. msg
@@ -32,6 +42,7 @@ end
 -- SavedVariables
 --   CommuniRaidDB.events[eventId]           = RaidEvent
 --   CommuniRaidDB.signups[eventId][player]  = Signup
+--   CommuniRaidDB.profiles["name-realm"]    = PlayerProfile
 ---------------------------------------------------------------------------
 
 local function db()
@@ -51,6 +62,47 @@ end
 
 local function isNonEmptyString(v)
     return type(v) == "string" and v ~= ""
+end
+
+-- Our realm the way it appears in "name-realm" sender names (no spaces).
+local function localRealm()
+    local realm = GetRealmName and GetRealmName()
+    if not isNonEmptyString(realm) then
+        return nil
+    end
+    return (realm:gsub("%s", ""))
+end
+
+-- "name-realm" key for the current player's PlayerProfile. UnitName("player")
+-- normally returns the short name, so the realm is appended; if the realm is
+-- unknown the short name is used as-is.
+local function playerFullName()
+    local name, realm = UnitName("player")
+    if not isNonEmptyString(name) or name:find("-", 1, true) then
+        return name
+    end
+    realm = isNonEmptyString(realm) and (realm:gsub("%s", "")) or localRealm()
+    if not realm then
+        return name
+    end
+    return name .. "-" .. realm
+end
+
+-- Cut s to at most maxLen bytes without leaving half a UTF-8 character.
+local function clampText(s, maxLen)
+    if #s <= maxLen then
+        return s
+    end
+    s = s:sub(1, maxLen)
+    local lead = s:find("[\192-\255][\128-\191]*$")
+    if lead then
+        local b = s:byte(lead)
+        local need = b >= 240 and 4 or b >= 224 and 3 or 2
+        if #s - lead + 1 < need then
+            s = s:sub(1, lead - 1)
+        end
+    end
+    return s
 end
 
 local function isSlotCount(v)
@@ -73,7 +125,7 @@ end
 
 local subscribers = {}
 
--- callbackFn(kind, record) where kind is "RaidEvent" or "Signup".
+-- callbackFn(kind, record) where kind is "RaidEvent", "Signup" or "PlayerProfile".
 function Core:OnChange(callbackFn)
     assert(type(callbackFn) == "function", "callbackFn must be a function")
     subscribers[#subscribers + 1] = callbackFn
@@ -151,6 +203,26 @@ local function validateSignup(r)
     return true
 end
 
+local function isShortString(v, maxLen)
+    return type(v) == "string" and #v <= maxLen
+end
+
+local function validateProfile(r)
+    if not isNonEmptyString(r.playerName) then return false, "missing playerName" end
+    if not isShortString(r.class, MAX_PROFILE_TEXT_LEN) then return false, "bad class" end
+    if not isShortString(r.spec, MAX_PROFILE_TEXT_LEN) then return false, "bad spec" end
+    local il = r.itemLevel
+    if type(il) ~= "number" or il < 0 or il > MAX_ITEM_LEVEL or il ~= math.floor(il) then
+        return false, "bad itemLevel"
+    end
+    if not VALID_PROFILE_ROLES[r.role] then return false, "invalid role " .. tostring(r.role) end
+    if type(r.isMain) ~= "boolean" then return false, "bad isMain" end
+    if not isShortString(r.availabilityNote, MAX_NOTE_LEN) then return false, "bad availabilityNote" end
+    if type(r.lastSeen) ~= "number" then return false, "missing lastSeen" end
+    if type(r.timestamp) ~= "number" then return false, "missing timestamp" end
+    return true
+end
+
 ---------------------------------------------------------------------------
 -- Store
 ---------------------------------------------------------------------------
@@ -180,6 +252,15 @@ local function storeSignup(record)
         return false
     end
     forEvent[record.player] = storedCopy(record)
+    return true
+end
+
+local function storeProfile(record)
+    local profiles = db().profiles
+    if not isNewer(record, profiles[record.playerName]) then
+        return false
+    end
+    profiles[record.playerName] = storedCopy(record)
     return true
 end
 
@@ -221,8 +302,27 @@ local function onSignup(record)
     end
 end
 
+-- Profiles are self-published only (DESIGN.md section 2): the author must be
+-- the player the profile describes. Comm checks this too.
+local function onPlayerProfile(record)
+    if record.authorName ~= record.playerName then
+        log("dropped PlayerProfile: author " .. tostring(record.authorName)
+            .. " is not " .. tostring(record.playerName))
+        return
+    end
+    local ok, reason = validateProfile(record)
+    if not ok then
+        log("dropped PlayerProfile from " .. tostring(record.authorName) .. ": " .. reason)
+        return
+    end
+    if storeProfile(record) then
+        notify("PlayerProfile", db().profiles[record.playerName])
+    end
+end
+
 Core._OnRaidEvent = onRaidEvent
 Core._OnSignup = onSignup
+Core._OnPlayerProfile = onPlayerProfile
 
 ---------------------------------------------------------------------------
 -- Local authoring
@@ -327,6 +427,69 @@ function Core:Signup(eventId, role, status)
     return true, sent, (not sent) and err or nil
 end
 
+-- Profile field sanitisers: return the cleaned value, or nil to keep the value
+-- already on file. Bad input is ignored or clamped, never an error.
+local function profileText(maxLen)
+    return function(v)
+        if type(v) ~= "string" then return nil end
+        return clampText(v, maxLen)
+    end
+end
+
+local PROFILE_FIELDS = {
+    { key = "class", default = "", clean = profileText(MAX_PROFILE_TEXT_LEN) },
+    { key = "spec", default = "", clean = profileText(MAX_PROFILE_TEXT_LEN) },
+    { key = "itemLevel", default = 0, clean = function(v)
+        if type(v) ~= "number" or v ~= v then return nil end
+        return math.max(0, math.min(MAX_ITEM_LEVEL, math.floor(v)))
+    end },
+    { key = "role", default = "FLEX", clean = function(v)
+        return VALID_PROFILE_ROLES[v] and v or nil
+    end },
+    { key = "isMain", default = true, clean = function(v)
+        if type(v) ~= "boolean" then return nil end
+        return v
+    end },
+    { key = "availabilityNote", default = "", clean = profileText(MAX_NOTE_LEN) },
+}
+
+-- Creates or updates the current player's own PlayerProfile, stores it and
+-- broadcasts it. fields: class, spec, itemLevel, role, isMain, availabilityNote.
+-- Missing or invalid values keep what is already on file (or a default),
+-- over-long text is truncated and itemLevel is clamped to 0..MAX_ITEM_LEVEL.
+-- Any playerName in fields is ignored: you can only publish your own profile.
+-- Returns playerName, sent, broadcastErr; nil, reason if no player name.
+function Core:PublishProfile(fields)
+    fields = fields or {}
+    local name = playerFullName()
+    if not isNonEmptyString(name) then
+        return nil, "player name unavailable"
+    end
+    local existing = db().profiles[name]
+    local record = {
+        recordType = "PlayerProfile",
+        playerName = name,
+        authorName = name,
+        lastSeen = time(),
+        timestamp = nextTimestamp(existing),
+    }
+    for _, f in ipairs(PROFILE_FIELDS) do
+        local v = f.clean(fields[f.key])
+        if v == nil and existing then v = existing[f.key] end
+        if v == nil then v = f.default end
+        record[f.key] = v
+    end
+    local ok, reason = validateProfile(record)
+    if not ok then
+        return nil, reason
+    end
+    storeProfile(record)
+    local stored = db().profiles[name]
+    local sent, err = broadcast(stored)
+    notify("PlayerProfile", stored)
+    return name, sent, (not sent) and err or nil
+end
+
 ---------------------------------------------------------------------------
 -- Queries
 ---------------------------------------------------------------------------
@@ -353,6 +516,24 @@ end
 
 function Core:GetEvent(eventId)
     return db().events[eventId]
+end
+
+function Core:GetPlayerFullName()
+    return playerFullName()
+end
+
+-- Cached PlayerProfile, or nil if we have never heard one. A name without a
+-- realm (as stored on Signups) is looked up on our own realm.
+function Core:GetProfile(name)
+    if not isNonEmptyString(name) then
+        return nil
+    end
+    local profiles = db().profiles
+    if profiles[name] then
+        return profiles[name]
+    end
+    local realm = not name:find("-", 1, true) and localRealm()
+    return realm and profiles[name .. "-" .. realm] or nil
 end
 
 -- Events starting in [epochDayStart, next local midnight), sorted by start.
@@ -458,6 +639,7 @@ local function registerHandlers()
     end
     CommuniRaid.Comm.RegisterHandler("RaidEvent", onRaidEvent)
     CommuniRaid.Comm.RegisterHandler("Signup", onSignup)
+    CommuniRaid.Comm.RegisterHandler("PlayerProfile", onPlayerProfile)
     handlersRegistered = true
 end
 
