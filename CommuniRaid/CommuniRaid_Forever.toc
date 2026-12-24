@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: CommuniRaid
+## Notes: LFG replacement - raid scheduling, profiles, progress, reviews
+## Author: Amiaki
+## Version: 0.1.0
+## SavedVariables: CommuniRaidDB
+
+Core\Core.lua
+Comm\Comm.lua
+UI\UI.lua

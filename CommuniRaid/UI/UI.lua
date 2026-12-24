@@ -1,0 +1,2 @@
+-- CommuniRaid UI.lua
+-- Placeholder main frame (Calendar / Profiles / Progress / Reviews tabs). Phase 1+.
