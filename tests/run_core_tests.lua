@@ -158,6 +158,31 @@ local function remoteProfile(name, extra)
     return r
 end
 
+-- kills = { [boss] = killedAt } -> wire bossesKilled string, built by hand so
+-- the tests pin the encoding rather than reuse Core's encoder.
+local function remoteProgress(name, kills, extra)
+    local names = {}
+    for boss in pairs(kills) do names[#names + 1] = boss end
+    table.sort(names)
+    local parts, last = {}, 0
+    for i, boss in ipairs(names) do
+        parts[i] = boss .. "@" .. kills[boss]
+        last = math.max(last, kills[boss])
+    end
+    local r = {
+        authorName = name,
+        player = name,
+        raidName = "Molten Core",
+        difficulty = "Normal",
+        bossesKilled = table.concat(parts, ";"),
+        lastUpdated = last,
+        timestamp = last,
+        contentHash = "prog" .. name,
+    }
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+end
+
 local function eventFields(extra)
     local f = {
         raidName = "Onyxia's Lair", difficulty = "Normal", startTime = at(25, 20),
@@ -195,8 +220,9 @@ test("handlers are registered on our ADDON_LOADED only, exactly once", function(
     eq(#registered, 0, "registered on another addon's ADDON_LOADED")
     c:fire("ADDON_LOADED", "CommuniRaid")
     c:fire("ADDON_LOADED", "CommuniRaid")
-    eq(#registered, 3)
+    eq(#registered, 4)
     eq(registered[3], "PlayerProfile")
+    eq(registered[4], "RaidProgress")
     ok(c.env.CommuniRaidDB and c.env.CommuniRaidDB.events and c.env.CommuniRaidDB.signups, "DB not initialised")
 end)
 
@@ -861,6 +887,337 @@ test("RosterPlayers lists everyone in display order; Page slices and clamps", fu
 end)
 
 ---------------------------------------------------------------------------
+-- Core: RaidProgress
+---------------------------------------------------------------------------
+
+local function bossList(rec)
+    local names = {}
+    for boss in pairs(rec.kills) do names[#names + 1] = boss end
+    table.sort(names)
+    return table.concat(names, ",")
+end
+
+test("ReportProgress stores under name-realm and broadcasts a flat wire record", function()
+    local a = newMockClient("Alice")
+    local name, sent = a.Core:ReportProgress("Molten Core", "Normal", "Lucifron")
+    eq(name, "Alice-Forever"); eq(sent, true)
+    local p = a.Core:GetProgress("Alice-Forever", "Molten Core", "Normal")
+    ok(p, "progress not stored")
+    eq(p.player, "Alice-Forever"); eq(p.authorName, "Alice-Forever")
+    eq(p.kills.Lucifron, NOW); eq(p.lastUpdated, NOW); eq(p.timestamp, NOW)
+    eq(#a.broadcasts, 1)
+    local b = a.broadcasts[1]
+    eq(b.recordType, "RaidProgress"); eq(b.player, "Alice-Forever"); eq(b.authorName, "Alice-Forever")
+    eq(b.raidName, "Molten Core"); eq(b.difficulty, "Normal")
+    eq(b.bossesKilled, "Lucifron@" .. NOW); eq(b.lastUpdated, NOW); eq(b.timestamp, NOW)
+    eq(b.kills, nil, "wire record must stay flat"); eq(b.contentHash, nil)
+    for k, v in pairs(b) do
+        ok(type(v) == "string" or type(v) == "number" or type(v) == "boolean", "non-flat field " .. k)
+    end
+end)
+
+test("ReportProgress is additive: separate reports accumulate, duplicates dedupe", function()
+    local a = newMockClient("Alice")
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Lucifron"))
+    a.clock.now = NOW + 600
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Magmadar"))
+    local p = a.Core:GetProgress("Alice", "Molten Core", "Normal")
+    eq(bossList(p), "Lucifron,Magmadar", "second report replaced the first")
+    eq(p.kills.Lucifron, NOW); eq(p.kills.Magmadar, NOW + 600); eq(p.lastUpdated, NOW + 600)
+    eq(a.broadcasts[2].bossesKilled, "Lucifron@" .. NOW .. ";Magmadar@" .. (NOW + 600),
+        "broadcast must carry the full merged list")
+
+    a.clock.now = NOW + 7200
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Lucifron")) -- killed again
+    p = a.Core:GetProgress("Alice", "Molten Core", "Normal")
+    eq(bossList(p), "Lucifron,Magmadar", "duplicate boss added twice")
+    eq(p.kills.Lucifron, NOW + 7200, "re-kill moves killedAt forward")
+
+    -- Other raid / difficulty keys are independent.
+    assert(a.Core:ReportProgress("Molten Core", "Heroic", "Ragnaros"))
+    assert(a.Core:ReportProgress("Onyxia's Lair", "Normal", "Onyxia"))
+    eq(bossList(a.Core:GetProgress("Alice", "Molten Core", "Normal")), "Lucifron,Magmadar")
+    eq(bossList(a.Core:GetProgress("Alice", "Molten Core", "Heroic")), "Ragnaros")
+end)
+
+test("ReportProgress validates raid/difficulty/boss without storing or broadcasting", function()
+    local a = newMockClient("Alice")
+    local long = string.rep("x", 65)
+    for _, bad in ipairs({
+        { "", "Normal", "Rag" }, { nil, "Normal", "Rag" }, { 5, "Normal", "Rag" },
+        { "MC", "", "Rag" }, { "MC", false, "Rag" }, { "MC", string.rep("d", 33), "Rag" },
+        { "MC", "Normal", "" }, { "MC", "Normal", {} }, { long, "Normal", "Rag" }, { "MC", "Normal", long },
+    }) do
+        local res, reason = a.Core:ReportProgress(bad[1], bad[2], bad[3])
+        eq(res, nil, "accepted " .. tostring(bad[1]) .. "/" .. tostring(bad[2]) .. "/" .. tostring(bad[3]))
+        ok(type(reason) == "string")
+    end
+    eq(next(a:db().progress), nil); eq(#a.broadcasts, 0)
+    -- Exactly at the caps is fine.
+    ok(a.Core:ReportProgress(string.rep("r", 64), string.rep("d", 32), string.rep("b", 64)))
+end)
+
+test("ReportProgress caps bosses per raid; no channel still stores", function()
+    local a = newMockClient("Alice")
+    a.commFail = "no channel"
+    for i = 1, a.Core.MAX_BOSSES do
+        local name, sent, err = a.Core:ReportProgress("MC", "Normal", "Boss" .. i)
+        eq(name, "Alice-Forever"); eq(sent, false); eq(err, "no channel")
+    end
+    local res, reason = a.Core:ReportProgress("MC", "Normal", "OneTooMany")
+    eq(res, nil); ok(reason:find("at most"), reason)
+    ok(a.Core:ReportProgress("MC", "Normal", "Boss1"), "re-reporting a known boss at the cap")
+end)
+
+test("boss names with delimiters survive encode/decode", function()
+    local a = newMockClient("Alice")
+    local weird = "C'Thun; the @Old% God"
+    assert(a.Core:ReportProgress("AQ40", "Normal", weird))
+    assert(a.Core:ReportProgress("AQ40", "Normal", "Skeram"))
+    local wire = a.broadcasts[2].bossesKilled
+    eq(wire, "C'Thun%3B the %40Old%25 God@" .. NOW .. ";Skeram@" .. NOW, "delimiters must be escaped")
+    local kills = assert(a.Core._DecodeKills(wire))
+    eq(kills[weird], NOW); eq(kills.Skeram, NOW)
+    eq(a.Core._EncodeKills(kills), wire, "encoding must be deterministic")
+
+    -- And a remote client stores the same names.
+    local b = newMockClient("Bob")
+    b:push("RaidProgress", { authorName = "Alice-Forever", player = "Alice-Forever", raidName = "AQ40",
+        difficulty = "Normal", bossesKilled = wire, lastUpdated = NOW, timestamp = NOW, contentHash = "x" })
+    eq(b.Core:GetProgress("Alice-Forever", "AQ40", "Normal").kills[weird], NOW)
+
+    for _, bad in ipairs({ "", "Rag", "Rag@", "@1", "Rag@1;", "Rag@1;Rag@2", "R%ag@1", "R%zzag@1", "Rag@-1", "Rag@1.5" }) do
+        eq(a.Core._DecodeKills(bad), nil, "decoded malformed " .. bad)
+    end
+end)
+
+test("incoming RaidProgress: author mismatch rejected, valid one stored with OnChange", function()
+    local a = newMockClient("Alice")
+    local calls = a:watch()
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Ragnaros = NOW }, { authorName = "Mallory-Forever" }))
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Ragnaros = NOW }, { authorName = "Bob" })) -- short != full
+    eq(a.Core:GetProgress("Bob-Forever", "Molten Core", "Normal"), nil, "spoofed progress stored")
+    eq(#calls, 0, "OnChange fired for a rejected record")
+    eq(#a.log, 2)
+    ok(a.log[1]:find("Mallory%-Forever is not Bob%-Forever"), a.log[1])
+
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Ragnaros = NOW - 10, Lucifron = NOW - 20 }))
+    local p = a.Core:GetProgress("Bob", "Molten Core", "Normal")
+    ok(p, "valid progress dropped")
+    eq(bossList(p), "Lucifron,Ragnaros"); eq(p.hopCount, nil); eq(p.bossesKilled, nil); eq(p.lastUpdated, NOW - 10)
+    eq(#calls, 1); eq(calls[1].kind, "RaidProgress"); eq(calls[1].record.player, "Bob-Forever")
+
+    -- Mallory can't add kills to Bob's record either.
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Onyxia = NOW }, { authorName = "Mallory-Forever" }))
+    eq(bossList(a.Core:GetProgress("Bob", "Molten Core", "Normal")), "Lucifron,Ragnaros")
+    eq(#calls, 1)
+end)
+
+test("incoming RaidProgress merges additively in any order and never shrinks", function()
+    local older = remoteProgress("Bob-Forever", { Lucifron = 100, Magmadar = 200 }, { contentHash = "h1" })
+    local newer = remoteProgress("Bob-Forever", { Lucifron = 150, Garr = 300 }, { contentHash = "h2" })
+    local c1, c2 = newMockClient("C1"), newMockClient("C2")
+    c1:push("RaidProgress", older); c1:push("RaidProgress", newer)
+    c2:push("RaidProgress", newer); c2:push("RaidProgress", older)
+    for _, c in ipairs({ c1, c2 }) do
+        local p = c.Core:GetProgress("Bob-Forever", "Molten Core", "Normal")
+        eq(bossList(p), "Garr,Lucifron,Magmadar", "union of kill lists")
+        eq(p.kills.Lucifron, 150, "later killedAt wins per boss")
+        eq(p.kills.Magmadar, 200); eq(p.lastUpdated, 300); eq(p.timestamp, 300)
+    end
+    -- An older, smaller record (e.g. a late relay) changes nothing and does not notify.
+    local calls = c1:watch()
+    c1:push("RaidProgress", remoteProgress("Bob-Forever", { Lucifron = 50 }))
+    c1:push("RaidProgress", newer) -- identical
+    eq(#calls, 0, "no-op merge notified")
+    eq(bossList(c1.Core:GetProgress("Bob-Forever", "Molten Core", "Normal")), "Garr,Lucifron,Magmadar")
+end)
+
+test("a local report merges onto progress heard from the network for our own name", function()
+    local a = newMockClient("Alice")
+    -- Our own earlier progress comes back to us via gossip (e.g. after a reinstall).
+    a:push("RaidProgress", remoteProgress("Alice-Forever", { Lucifron = NOW - 86400 }))
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Magmadar"))
+    eq(bossList(a.Core:GetProgress("Alice", "Molten Core", "Normal")), "Lucifron,Magmadar")
+    eq(a.broadcasts[1].bossesKilled, "Lucifron@" .. (NOW - 86400) .. ";Magmadar@" .. NOW)
+end)
+
+test("invalid incoming RaidProgress fields are dropped and logged", function()
+    local a = newMockClient("Alice")
+    local many = {}
+    for i = 1, 41 do many["B" .. i] = NOW end
+    for _, bad in ipairs({
+        { raidName = "" }, { raidName = string.rep("r", 65) }, { difficulty = "" }, { difficulty = 3 },
+        { bossesKilled = "" }, { bossesKilled = 7 }, { bossesKilled = "Rag@x" },
+        { bossesKilled = string.rep("b", 65) .. "@1" }, { lastUpdated = "now" }, { player = "", authorName = "" },
+    }) do
+        a:push("RaidProgress", remoteProgress("Carl-Forever", { Rag = NOW }, bad))
+    end
+    a:push("RaidProgress", remoteProgress("Carl-Forever", many))
+    eq(next(a:db().progress), nil, "invalid progress stored")
+    eq(#a.log, 11, "each rejection should be logged")
+end)
+
+test("GetProgress / GetProgressForPlayer / GetAllProgress", function()
+    local a = newMockClient("Alice")
+    eq(a.Core:GetProgress("Bob-Forever", "Molten Core", "Normal"), nil)
+    eq(a.Core:GetProgress(nil, "Molten Core", "Normal"), nil)
+    eq(#a.Core:GetProgressForPlayer("Bob"), 0)
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Rag = NOW }, { raidName = "Molten Core", difficulty = "Normal" }))
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Ony = NOW }, { raidName = "Onyxia's Lair", difficulty = "Normal" }))
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Rag = NOW }, { raidName = "Molten Core", difficulty = "Heroic" }))
+    a:push("RaidProgress", remoteProgress("Zed-Elsewhere", { Rag = NOW }))
+    ok(a.Core:GetProgress("Bob", "Molten Core", "Normal"), "short name should resolve on own realm")
+    eq(a.Core:GetProgress("Bob", "Molten Core", "Mythic"), nil)
+    eq(a.Core:GetProgress("Bob", "Blackwing Lair", "Normal"), nil)
+    eq(a.Core:GetProgress("Zed", "Molten Core", "Normal"), nil, "short name must not match another realm")
+    local list = a.Core:GetProgressForPlayer("Bob-Forever")
+    eq(#list, 3)
+    eq(list[1].raidName .. "/" .. list[1].difficulty, "Molten Core/Heroic")
+    eq(list[2].raidName .. "/" .. list[2].difficulty, "Molten Core/Normal")
+    eq(list[3].raidName, "Onyxia's Lair")
+    eq(#a.Core:GetAllProgress(), 4)
+end)
+
+test("GetRecentKillers: distinct players, inclusive window start, future skew bound", function()
+    local a = newMockClient("Alice")
+    local W = 7 * 86400
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Rag = NOW - W }))         -- exactly at start: in
+    a:push("RaidProgress", remoteProgress("Cat-Forever", { Rag = NOW - W - 1 }))     -- one second too old
+    a:push("RaidProgress", remoteProgress("Dan-Forever", { Rag = NOW }))             -- now: in
+    a:push("RaidProgress", remoteProgress("Eve-Forever", { Rag = NOW + 300 }))       -- max skew: in
+    a:push("RaidProgress", remoteProgress("Fay-Forever", { Rag = NOW + 301 }))       -- too far ahead
+    a:push("RaidProgress", remoteProgress("Gus-Forever", { Rag = NOW }, { difficulty = "Heroic" }))
+    a:push("RaidProgress", remoteProgress("Hal-Forever", { Garr = NOW }))            -- other boss
+    -- Bob reporting the boss twice is still one player.
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Rag = NOW - W, Garr = NOW - 5 }, { contentHash = "b2" }))
+
+    local names, n = a.Core:GetRecentKillers("Molten Core", "Normal", "Rag", W)
+    eq(n, 3); eq(table.concat(names, ","), "Bob-Forever,Dan-Forever,Eve-Forever")
+    local _, dflt = a.Core:GetRecentKillers("Molten Core", "Normal", "Rag")
+    eq(dflt, 3, "default window is RECENT_KILL_WINDOW (7 days)")
+    local _, short = a.Core:GetRecentKillers("Molten Core", "Normal", "Rag", 0)
+    eq(short, 2, "zero window: only kills at now..now+skew")
+    eq(select(2, a.Core:GetRecentKillers("Molten Core", "Heroic", "Rag", W)), 1)
+    eq(select(2, a.Core:GetRecentKillers("Molten Core", "Normal", "Nobody", W)), 0)
+    eq(select(2, a.Core:GetRecentKillers("Blackwing Lair", "Normal", "Rag", W)), 0)
+
+    a.clock.now = NOW + 1 -- Bob's kill slides out, Fay's future kill slides into the skew bound
+    names = a.Core:GetRecentKillers("Molten Core", "Normal", "Rag", W)
+    eq(table.concat(names, ","), "Dan-Forever,Eve-Forever,Fay-Forever")
+end)
+
+test("OnChange fires for local reports, including repeats", function()
+    local a = newMockClient("Alice")
+    local calls = a:watch()
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Lucifron"))
+    eq(#calls, 1); eq(calls[1].kind, "RaidProgress"); eq(calls[1].record.player, "Alice-Forever")
+    eq(calls[1].record.kills.Lucifron, NOW)
+    a.Core:ReportProgress("", "Normal", "Lucifron") -- invalid
+    eq(#calls, 1, "invalid report notified")
+end)
+
+---------------------------------------------------------------------------
+-- UILogic: progress
+---------------------------------------------------------------------------
+
+test("BuildProgressReport trims, requires every field, enforces caps", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local r = assert(L.BuildProgressReport({ raidName = " Molten Core ", difficulty = "Normal ", bossName = " Garr" }))
+    eq(r.raidName, "Molten Core"); eq(r.difficulty, "Normal"); eq(r.bossName, "Garr")
+    ok(a.Core:ReportProgress(r.raidName, r.difficulty, r.bossName), "output rejected by ReportProgress")
+    for key, bad in pairs({ raidName = "  ", difficulty = "", bossName = string.rep("b", 65) }) do
+        local form = { raidName = "MC", difficulty = "Normal", bossName = "Garr" }
+        form[key] = bad
+        local res, err = L.BuildProgressReport(form)
+        eq(res, nil, "accepted bad " .. key); ok(type(err) == "string")
+    end
+    eq(select(2, L.BuildProgressReport({ raidName = "MC", difficulty = "N" })), "boss name is required")
+end)
+
+test("KnownRaids merges event and progress raids, distinct and sorted", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    eq(#L.KnownRaids({}, {}), 0)
+    a:push("RaidEvent", remoteEvent("Carol", { raidName = "Onyxia's Lair", difficulty = "Normal" }))
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-2-2", raidName = "Molten Core", difficulty = "" }))
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Rag = NOW }))
+    a:push("RaidProgress", remoteProgress("Dan-Forever", { Rag = NOW }))
+    a:push("RaidProgress", remoteProgress("Dan-Forever", { Ony = NOW }, { raidName = "Onyxia's Lair" }))
+    local raids = L.KnownRaids(a.Core:GetUpcomingEvents(), a.Core:GetAllProgress())
+    eq(#raids, 3)
+    eq(raids[1].raidName .. "/" .. raids[1].difficulty, "Molten Core/")
+    eq(raids[2].raidName .. "/" .. raids[2].difficulty, "Molten Core/Normal")
+    eq(raids[3].raidName .. "/" .. raids[3].difficulty, "Onyxia's Lair/Normal")
+end)
+
+test("BossChecklist: union of reported bosses, own ticks, others-recent excludes self", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    eq(#L.BossChecklist("Molten Core", "Normal", "Alice-Forever"), 0)
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Lucifron = NOW - 100, Garr = NOW - 100 }))
+    a:push("RaidProgress", remoteProgress("Cat-Forever", { Garr = NOW - 30 * 86400 })) -- not recent
+    a:push("RaidProgress", remoteProgress("Dan-Forever", { Onyxia = NOW }, { raidName = "Onyxia's Lair" }))
+    a.clock.now = NOW
+    assert(a.Core:ReportProgress("Molten Core", "Normal", "Garr"))
+
+    local rows = L.BossChecklist("Molten Core", "Normal", "Alice-Forever")
+    eq(#rows, 2, "Onyxia (other raid) must not appear")
+    eq(rows[1].boss, "Garr"); eq(rows[1].killed, true); eq(rows[1].killedAt, NOW)
+    eq(rows[1].othersRecent, 1, "Bob only: Cat is too old, Alice is self")
+    eq(rows[2].boss, "Lucifron"); eq(rows[2].killed, false); eq(rows[2].killedAt, nil); eq(rows[2].othersRecent, 1)
+
+    eq(L.FormatChecklistRow(rows[1], NOW + 86400), "[x] Garr - 1 day ago (1 other recent)")
+    eq(L.FormatChecklistRow(rows[2], NOW), "[ ] Lucifron (1 other recent)")
+    eq(L.FormatChecklistRow({ boss = "X", killed = false, othersRecent = 0 }, NOW), "[ ] X (0 others recent)")
+end)
+
+test("FormatProgressLines / FormatProgressSummary label progress as self-reported", function()
+    local a = newMockClient("Alice")
+    local L = a.Logic
+    local none = L.FormatProgressLines("Bob", a.Core:GetProgressForPlayer("Bob"), NOW)
+    eq(#none, 2)
+    eq(none[1], "Bob - raid progress (Self-reported, unverified.)")
+    eq(none[2], "No raid progress reported yet.")
+    eq(#L.FormatProgressSummary({}), 0)
+
+    a:push("RaidProgress", remoteProgress("Bob-Forever", { Lucifron = NOW - 2 * 86400, Garr = NOW - 3600 }))
+    a:push("RaidProgress", remoteProgress("Dan-Forever", { Garr = NOW - 60 }))
+    local lines = L.FormatProgressLines("Bob", a.Core:GetProgressForPlayer("Bob"), NOW)
+    local text = table.concat(lines, "\n")
+    ok(lines[1]:find("Self-reported, unverified", 1, true), lines[1])
+    ok(text:find("Molten Core (Normal): 2 bosses, updated 1 h ago", 1, true), text)
+    ok(text:find("  Garr - reported 1 h ago (1 other recent)", 1, true), text)
+    ok(text:find("  Lucifron - reported 2 days ago (0 others recent)", 1, true), text)
+    ok(text:find("does not confirm", 1, true), "missing context-only note")
+    for _, word in ipairs({ "verified", "corroborated", "confirmed" }) do
+        for _, line in ipairs(lines) do
+            local lower = line:lower()
+            ok(not lower:find(" " .. word, 1, true) or lower:find("un" .. word, 1, true)
+                or lower:find("not confirm", 1, true), "overclaiming text: " .. line)
+        end
+    end
+
+    for i = 1, 3 do
+        a:push("RaidProgress", remoteProgress("Bob-Forever", { Boss = NOW }, { raidName = "Raid" .. i, contentHash = "r" .. i }))
+    end
+    local summary = L.FormatProgressSummary(a.Core:GetProgressForPlayer("Bob"))
+    eq(summary[1], "Raid progress (Self-reported, unverified.):")
+    eq(summary[2], "Molten Core (Normal): 2 bosses")
+    eq(summary[3], "Raid1 (Normal): 1 boss")
+    eq(#summary, 5); eq(summary[5], "+1 more")
+end)
+
+test("ParseSlashCommand: progress [name]", function()
+    local L = newMockClient("Alice").Logic
+    local cmd, arg = L.ParseSlashCommand("progress")
+    eq(cmd, "progress"); eq(arg, nil)
+    cmd, arg = L.ParseSlashCommand("Progress Bob-Forever")
+    eq(cmd, "progress"); eq(arg, "Bob-Forever")
+end)
+
+---------------------------------------------------------------------------
 -- Integration with the real Comm.lua
 ---------------------------------------------------------------------------
 
@@ -967,6 +1324,36 @@ test("integration: profile gossip between real Comm clients; spoofed profile is 
     flush()
     eq(bob.Core:GetProfile("Alice").itemLevel, 63); eq(bob.Core:GetProfile("Alice").class, "Paladin")
     eq(#bobCalls, 2)
+end)
+
+test("integration: progress gossip accumulates on peers; spoofed progress is refused", function()
+    local clients, flush = newGuild({ "Alice", "Bob", "Mallory" })
+    local alice, bob = clients.Alice, clients.Bob
+    local bobCalls = {}
+    bob.Core:OnChange(function(kind, r) bobCalls[#bobCalls + 1] = kind .. ":" .. r.player end)
+
+    local weird = "C'Thun; the @Old% God"
+    assert(alice.Core:ReportProgress("Molten Core", "Normal", "Lucifron"))
+    flush()
+    alice.clock.now = NOW + 60
+    assert(alice.Core:ReportProgress("Molten Core", "Normal", weird))
+    flush()
+    local seen = bob.Core:GetProgress("Alice", "Molten Core", "Normal")
+    ok(seen, "Bob did not receive Alice's progress")
+    eq(bossList(seen), "C'Thun; the @Old% God,Lucifron")
+    eq(seen.kills.Lucifron, NOW); eq(seen.kills[weird], NOW + 60)
+    eq(#bobCalls, 2); eq(bobCalls[2], "RaidProgress:Alice-Forever")
+
+    local okSpoof = clients.Mallory.env.CommuniRaid.Comm.Broadcast({ recordType = "RaidProgress",
+        player = "Alice-Forever", authorName = "Mallory-Forever", raidName = "Molten Core",
+        difficulty = "Normal", bossesKilled = "Ragnaros@" .. NOW, lastUpdated = NOW })
+    eq(okSpoof, false, "Comm let Mallory sign as someone else")
+    flush()
+    eq(bossList(bob.Core:GetProgress("Alice", "Molten Core", "Normal")), "C'Thun; the @Old% God,Lucifron")
+
+    assert(bob.Core:ReportProgress("Molten Core", "Normal", "Lucifron"))
+    flush()
+    eq(select(2, alice.Core:GetRecentKillers("Molten Core", "Normal", "Lucifron")), 2)
 end)
 
 ---------------------------------------------------------------------------

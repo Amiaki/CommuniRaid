@@ -21,7 +21,7 @@ What it covers:
 - serializer round-trip (including delimiter and control characters), deterministic output, and rejection of malformed input
 - chunking and reassembly, including records that need 3+ chunks, out-of-order chunks, and dropping incomplete sets after the TTL
 - channel selection, and Broadcast skipping the send when the player has no channel
-- the validation gate: required fields, contentHash integrity, the RaidEvent `authorName == leader` rule, and the PlayerProfile `authorName == playerName` rule
+- the validation gate: required fields, contentHash integrity, the RaidEvent `authorName == leader` rule, the PlayerProfile `authorName == playerName` rule, and the RaidProgress `authorName == player` rule
 - dedup by contentHash, the bounded seen-hash table, the relay hop cap, and gossip that stops on its own
 
 ## Core + UI logic tests
@@ -32,7 +32,7 @@ lua5.1 tests/run_core_tests.lua
 
 `run_core_tests.lua` loads `CommuniRaid/Core/Core.lua` and
 `CommuniRaid/UI/UILogic.lua` with a mock Comm that records `Broadcast` calls and
-lets a test push fake incoming records into the registered handlers. Three
+lets a test push fake incoming records into the registered handlers. Four
 integration tests load the real `Comm.lua` on several clients in a fake guild.
 Dates are built with `os.time` tables, so results do not depend on the
 machine's timezone.
@@ -47,7 +47,10 @@ What it covers:
 - `PublishProfile`: stored under "name-realm" and broadcast, partial updates keep other fields, a quick second update wins LWW, and bad input is clamped or ignored (including UTF-8-safe note truncation)
 - incoming PlayerProfile: rejected when the author is not the player, rejected when fields are invalid, LWW merge
 - `GetProfile`: nil when not cached, short names resolve on the player's own realm
-- UILogic helpers: which signup buttons are enabled, event and profile form parsing, date helpers, profile viewer text, roster player list + paging, slash command parsing
+- `ReportProgress`: separate reports for different bosses add up instead of replacing each other, repeat reports dedupe, input validation and the per-raid boss cap, and boss names containing the `;` `@` `%` delimiters survive the `bossesKilled` string encoding
+- incoming RaidProgress: rejected when the author is not the player or fields are invalid; merged as a union (later kill time wins per boss) that gives the same result in any arrival order and never shrinks
+- `GetProgress` / `GetProgressForPlayer` / `GetAllProgress`, and `GetRecentKillers` window edges (inclusive start, future clock-skew bound, distinct players)
+- UILogic helpers: which signup buttons are enabled, event, profile and progress form parsing, date helpers, profile viewer text, roster player list + paging, slash command parsing, known-raid picker, boss checklist rows, and the progress viewer/summary text (checks it is labelled self-reported/unverified)
 
 `UI.lua` (the CreateFrame widgets) is not loaded. Only a real client can
 exercise it.

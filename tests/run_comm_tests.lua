@@ -455,6 +455,26 @@ test("self-published validation: PlayerProfile whose author is not the player is
     ok(not sentOk, "local Broadcast of someone else's profile allowed"); ok(reason:find("player"), reason)
 end)
 
+test("self-reported validation: RaidProgress whose author is not the player is dropped", function()
+    local w = newWorld()
+    local bob = newClient(w, "Bob", { guild = "G" })
+    bob:listen("RaidProgress")
+    local spoof = forgeRecord(bob, { recordType = "RaidProgress", player = "Carol-Forever",
+        authorName = "Mallory-Forever", raidName = "Molten Core", difficulty = "Normal",
+        bossesKilled = "Ragnaros@1000", lastUpdated = 1000 })
+    deliver(bob, spoof, "Mallory-Forever")
+    eq(#bob.received, 0, "spoofed RaidProgress delivered")
+    eq(#bob.sent, 0, "spoofed RaidProgress relayed")
+    local genuine = forgeRecord(bob, { recordType = "RaidProgress", player = "Carol-Forever",
+        authorName = "Carol-Forever", raidName = "Molten Core", difficulty = "Normal",
+        bossesKilled = "Ragnaros@1000", lastUpdated = 1000 })
+    deliver(bob, genuine)
+    eq(#bob.received, 1, "genuine RaidProgress dropped")
+    eq(bob.received[1].record.bossesKilled, "Ragnaros@1000", "delimited string field must round-trip")
+    local sentOk, reason = bob.Comm.Broadcast({ recordType = "RaidProgress", player = "Carol-Forever" })
+    ok(not sentOk, "local Broadcast of someone else's progress allowed"); ok(reason:find("player"), reason)
+end)
+
 test("records missing required fields or with a forged contentHash are dropped", function()
     local w = newWorld()
     local bob = newClient(w, "Bob", { guild = "G" })

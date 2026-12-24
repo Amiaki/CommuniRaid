@@ -1,11 +1,12 @@
 -- CommuniRaid UI.lua
 -- Main frame: 7-day calendar, roster detail + signup buttons, and the leader's
 -- Create Event form. A separate Profile frame edits the player's own profile
--- or shows someone else's cached one. Hand-rolled CreateFrame widgets, no
--- libraries.
+-- or shows someone else's cached one. A Progress frame holds the player's own
+-- boss checklist or a read-only view of someone else's self-reported progress.
+-- Hand-rolled CreateFrame widgets, no libraries.
 -- Decisions about what to show live in UILogic.lua so they can be tested
 -- outside the client; this file only builds and fills widgets.
--- Later phases add Progress / Reviews tabs.
+-- Later phases add a Reviews tab.
 
 CommuniRaid = CommuniRaid or {}
 local UI = {}
@@ -35,6 +36,13 @@ local playersPage = 1 -- page of the roster's player buttons
 local profileFrame    -- created lazily
 local profileMode     -- "edit", or the name of the player being viewed
 local profileRole     -- role currently picked in the editor
+
+local progressFrame   -- created lazily
+local progressMode    -- "mine", or the name of the player being viewed
+local progressPage = 1
+local knownRaidIndex = 0 -- position in Logic.KnownRaids for the < > picker
+local CHECKLIST_ROWS = 10
+local PROGRESS_VIEW_LINES = 20
 
 local function say(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99CommuniRaid|r: " .. msg)
@@ -411,11 +419,14 @@ local function showProfileTooltip(owner, name)
     for i = 2, #lines do
         GameTooltip:AddLine(lines[i], 0.9, 0.9, 0.9, true)
     end
+    for _, line in ipairs(Logic.FormatProgressSummary(Core:GetProgressForPlayer(name))) do
+        GameTooltip:AddLine(line, 1, 0.82, 0, true)
+    end
     GameTooltip:Show()
 end
 
 -- Roster players as buttons under the roster text: hover for the cached
--- profile, click to open it in the Profile frame.
+-- profile and progress summary, click to open the profile in the Profile frame.
 local function buildPlayers(parent)
     local top = DETAIL_TOP - ROSTER_TEXT_H - 4
     local p = CreateFrame("Frame", nil, parent)
@@ -482,6 +493,11 @@ local function refreshProfileView()
         return
     end
     local lines = Logic.FormatProfileLines(Core:GetProfile(profileMode), profileMode, time())
+    local summary = Logic.FormatProgressSummary(Core:GetProgressForPlayer(profileMode))
+    if #summary > 0 then
+        lines[#lines + 1] = ""
+        for _, line in ipairs(summary) do lines[#lines + 1] = line end
+    end
     profileFrame.view:SetText(table.concat(lines, "\n"))
 end
 
@@ -598,9 +614,15 @@ local function buildProfileFrame()
 
     frame.view = label(frame, "", "GameFontHighlight")
     frame.view:SetPoint("TOPLEFT", 14, -34)
-    frame.view:SetSize(330, 220)
+    frame.view:SetSize(330, 196)
     frame.view:SetJustifyH("LEFT")
     frame.view:SetJustifyV("TOP")
+
+    frame.progress = button(frame, "Raid Progress", 120)
+    frame.progress:SetPoint("BOTTOMLEFT", 12, 10)
+    frame.progress:SetScript("OnClick", function()
+        if profileMode ~= "edit" then UI.ShowProgress(profileMode) end
+    end)
 
     frame.edit = buildProfileEditor(frame)
 end
@@ -623,6 +645,7 @@ function UI.ShowProfileEditor()
     selectProfileRole(values.role)
     setProfileTitle("My Profile")
     profileFrame.view:Hide()
+    profileFrame.progress:Hide()
     e:Show()
     profileFrame:Show()
 end
@@ -636,8 +659,294 @@ function UI.ShowProfile(name)
     setProfileTitle("Profile - " .. name)
     profileFrame.edit:Hide()
     profileFrame.view:Show()
+    profileFrame.progress:Show()
     profileFrame:Show()
     refreshProfileView()
+end
+
+---------------------------------------------------------------------------
+-- Progress frame
+---------------------------------------------------------------------------
+
+local function setProgressTitle(text)
+    if progressFrame.TitleText then
+        progressFrame.TitleText:SetText(text)
+    else
+        progressFrame.title:SetText(text)
+    end
+end
+
+local function readProgressForm()
+    local m = progressFrame.mine
+    return { raidName = m.raidName:GetText(), difficulty = m.difficulty:GetText(), bossName = m.boss:GetText() }
+end
+
+local function refreshChecklist()
+    local m = progressFrame.mine
+    local form = readProgressForm()
+    local raidName, difficulty = Logic.Trim(form.raidName), Logic.Trim(form.difficulty)
+    local rows = {}
+    if raidName ~= "" and difficulty ~= "" then
+        rows = Logic.BossChecklist(raidName, difficulty, Core:GetPlayerFullName())
+    end
+    local items, page, pageCount = Logic.Page(rows, progressPage, CHECKLIST_ROWS)
+    progressPage = page
+    local now = time()
+    for i, b in ipairs(m.rows) do
+        local row = items[i]
+        b.row = row
+        if row then
+            b.text:SetText(Logic.FormatChecklistRow(row, now))
+            if row.killed then b.text:SetTextColor(0.5, 1, 0.5) else b.text:SetTextColor(1, 1, 1) end
+            b:Show()
+        else
+            b:Hide()
+        end
+    end
+    m.empty:SetText(#rows == 0 and "No bosses reported for this raid yet. Type a boss below to add one." or "")
+    m.pageText:SetText(pageCount > 1 and (page .. "/" .. pageCount) or "")
+    m.prev:SetShown(pageCount > 1)
+    m.next:SetShown(pageCount > 1)
+end
+
+local function refreshProgressView()
+    local v = progressFrame.view
+    local lines = Logic.FormatProgressLines(progressMode, Core:GetProgressForPlayer(progressMode), time())
+    local items, page, pageCount = Logic.Page(lines, progressPage, PROGRESS_VIEW_LINES)
+    progressPage = page
+    v.text:SetText(table.concat(items, "\n"))
+    v.pageText:SetText(pageCount > 1 and (page .. "/" .. pageCount) or "")
+    v.prev:SetShown(pageCount > 1)
+    v.next:SetShown(pageCount > 1)
+end
+
+local function refreshProgress()
+    if not (progressFrame and progressFrame:IsShown()) then
+        return
+    end
+    if progressMode == "mine" then
+        refreshChecklist()
+    else
+        refreshProgressView()
+    end
+end
+
+local function doReportProgress(bossName)
+    local m = progressFrame.mine
+    local form = readProgressForm()
+    form.bossName = bossName or form.bossName
+    local report, err = Logic.BuildProgressReport(form)
+    if not report then
+        m.error:SetText(err)
+        return
+    end
+    local name, sentOrReason = Core:ReportProgress(report.raidName, report.difficulty, report.bossName)
+    if not name then
+        m.error:SetText(tostring(sentOrReason))
+        return
+    end
+    m.error:SetText("")
+    if not bossName then m.boss:SetText("") end
+    if not sentOrReason then
+        say("progress saved locally; not broadcast (no guild/group channel).")
+    end
+    refreshProgress()
+end
+
+local function pickKnownRaid(delta)
+    local raids = Logic.KnownRaids(Core:GetUpcomingEvents(), Core:GetAllProgress())
+    if #raids == 0 then
+        progressFrame.mine.error:SetText("No raids known yet from events or progress; type one.")
+        return
+    end
+    knownRaidIndex = (knownRaidIndex + delta - 1) % #raids + 1
+    local r = raids[knownRaidIndex]
+    local m = progressFrame.mine
+    m.raidName:SetText(r.raidName)
+    m.difficulty:SetText(r.difficulty)
+    m.picked:SetText(knownRaidIndex .. "/" .. #raids)
+    m.error:SetText("")
+    progressPage = 1
+    refreshChecklist()
+end
+
+local function pager(parent, onPrev, onNext)
+    local nextBtn = button(parent, ">", 22, 16)
+    nextBtn:SetPoint("BOTTOMRIGHT", 0, 0)
+    local text = label(parent, "", "GameFontHighlightSmall")
+    text:SetPoint("RIGHT", nextBtn, "LEFT", -4, 0)
+    local prev = button(parent, "<", 22, 16)
+    prev:SetPoint("RIGHT", text, "LEFT", -4, 0)
+    prev:SetScript("OnClick", onPrev)
+    nextBtn:SetScript("OnClick", onNext)
+    parent.prev, parent.next, parent.pageText = prev, nextBtn, text
+end
+
+local function buildChecklist(parent)
+    local m = CreateFrame("Frame", nil, parent)
+    m:SetPoint("TOPLEFT", 14, -34)
+    m:SetSize(412, 400)
+    local LX = 70
+
+    local function row(y, text)
+        local l = label(m, text)
+        l:SetPoint("TOPLEFT", 0, y - 4)
+    end
+
+    local function onFormChanged(_, userInput)
+        if userInput then
+            progressPage = 1
+            refreshChecklist()
+        end
+    end
+
+    row(0, "Raid")
+    m.raidName = editBox(m, 180)
+    m.raidName:SetMaxLetters(Core.MAX_RAID_NAME_LEN)
+    m.raidName:SetPoint("TOPLEFT", LX, 0)
+    m.raidName:SetScript("OnTextChanged", onFormChanged)
+    local prevRaid = button(m, "<", 22, 20)
+    prevRaid:SetPoint("LEFT", m.raidName, "RIGHT", 6, 0)
+    prevRaid:SetScript("OnClick", function() pickKnownRaid(-1) end)
+    local nextRaid = button(m, ">", 22, 20)
+    nextRaid:SetPoint("LEFT", prevRaid, "RIGHT", 2, 0)
+    nextRaid:SetScript("OnClick", function() pickKnownRaid(1) end)
+    m.picked = label(m, "known raids", "GameFontDisableSmall")
+    m.picked:SetPoint("LEFT", nextRaid, "RIGHT", 6, 0)
+
+    row(-26, "Difficulty")
+    m.difficulty = editBox(m, 100)
+    m.difficulty:SetMaxLetters(Core.MAX_DIFFICULTY_LEN)
+    m.difficulty:SetPoint("TOPLEFT", LX, -26)
+    m.difficulty:SetScript("OnTextChanged", onFormChanged)
+
+    local heading = label(m, "Your kills (click an unticked boss to report it):", "GameFontNormalSmall")
+    heading:SetPoint("TOPLEFT", 0, -56)
+
+    m.rows = {}
+    for i = 1, CHECKLIST_ROWS do
+        local b = CreateFrame("Button", nil, m)
+        b:SetSize(412, 18)
+        b:SetPoint("TOPLEFT", 0, -72 - (i - 1) * 19)
+        b:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("LEFT", 3, 0)
+        b.text:SetPoint("RIGHT", -3, 0)
+        b.text:SetJustifyH("LEFT")
+        b:SetScript("OnClick", function(self)
+            if self.row and not self.row.killed then doReportProgress(self.row.boss) end
+        end)
+        b:Hide()
+        m.rows[i] = b
+    end
+    m.empty = label(m, "", "GameFontDisableSmall")
+    m.empty:SetPoint("TOPLEFT", 0, -76)
+
+    local pageHolder = CreateFrame("Frame", nil, m)
+    pageHolder:SetPoint("TOPRIGHT", 0, -56)
+    pageHolder:SetSize(90, 16)
+    pager(pageHolder,
+        function() progressPage = progressPage - 1; refreshChecklist() end,
+        function() progressPage = progressPage + 1; refreshChecklist() end)
+    m.prev, m.next, m.pageText = pageHolder.prev, pageHolder.next, pageHolder.pageText
+
+    local addY = -72 - CHECKLIST_ROWS * 19 - 8
+    row(addY, "Boss")
+    m.boss = editBox(m, 180)
+    m.boss:SetMaxLetters(Core.MAX_BOSS_NAME_LEN)
+    m.boss:SetPoint("TOPLEFT", LX, addY)
+    m.boss:SetScript("OnEnterPressed", function(self) self:ClearFocus(); doReportProgress() end)
+    local add = button(m, "Mark Killed", 100)
+    add:SetPoint("LEFT", m.boss, "RIGHT", 8, 0)
+    add:SetScript("OnClick", function() doReportProgress() end)
+
+    m.error = label(m, "", "GameFontRedSmall")
+    m.error:SetPoint("TOPLEFT", 0, addY - 26)
+    m.error:SetWidth(412)
+    m.error:SetJustifyH("LEFT")
+
+    local note = label(m, "Your kills are shared as " .. Logic.PROGRESS_DISCLAIMER:lower() .. " "
+        .. Logic.RECENT_NOTE, "GameFontDisableSmall")
+    note:SetPoint("TOPLEFT", 0, addY - 44)
+    note:SetWidth(412)
+    note:SetJustifyH("LEFT")
+    return m
+end
+
+local function buildProgressView(parent)
+    local v = CreateFrame("Frame", nil, parent)
+    v:SetPoint("TOPLEFT", 14, -34)
+    v:SetSize(412, 400)
+    v.text = label(v, "", "GameFontHighlightSmall")
+    v.text:SetPoint("TOPLEFT", 0, 0)
+    v.text:SetSize(412, 376)
+    v.text:SetJustifyH("LEFT")
+    v.text:SetJustifyV("TOP")
+    pager(v,
+        function() progressPage = progressPage - 1; refreshProgressView() end,
+        function() progressPage = progressPage + 1; refreshProgressView() end)
+    return v
+end
+
+local function buildProgressFrame()
+    local ok, frame = pcall(CreateFrame, "Frame", "CommuniRaidProgressFrame", UIParent, "BasicFrameTemplateWithInset")
+    if not ok then
+        frame = CreateFrame("Frame", "CommuniRaidProgressFrame", UIParent)
+        local bg = frame:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        setColor(bg, 0, 0, 0, 0.85)
+        frame.title = label(frame, "", "GameFontNormal")
+        frame.title:SetPoint("TOP", 0, -6)
+    end
+    progressFrame = frame
+    frame:SetSize(440, 450)
+    frame:SetPoint("CENTER", 60, 20)
+    frame:SetFrameStrata("DIALOG")
+    frame:SetToplevel(true)
+    frame:SetFrameLevel(20)
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+    frame:Hide()
+    tinsert(UISpecialFrames, "CommuniRaidProgressFrame")
+
+    frame.mine = buildChecklist(frame)
+    frame.view = buildProgressView(frame)
+end
+
+-- The current player's boss checklist.
+function UI.ShowProgressEditor()
+    if not progressFrame then
+        buildProgressFrame()
+    end
+    progressMode = "mine"
+    progressPage = 1
+    progressFrame.mine.error:SetText("")
+    setProgressTitle("My Raid Progress")
+    progressFrame.view:Hide()
+    progressFrame.mine:Show()
+    progressFrame:Show()
+    if progressFrame.mine.raidName:GetText() == "" then
+        pickKnownRaid(1) -- prefill from events/progress when any are known
+        progressFrame.mine.error:SetText("")
+    end
+    refreshProgress()
+end
+
+-- Read-only view of name's self-reported progress.
+function UI.ShowProgress(name)
+    if not progressFrame then
+        buildProgressFrame()
+    end
+    progressMode = name
+    progressPage = 1
+    setProgressTitle("Raid Progress - " .. name .. " (self-reported)")
+    progressFrame.mine:Hide()
+    progressFrame.view:Show()
+    progressFrame:Show()
+    refreshProgress()
 end
 
 local function build()
@@ -680,6 +989,9 @@ local function build()
     local myProfile = button(main, "My Profile", 100)
     myProfile:SetPoint("TOPRIGHT", -12, -30)
     myProfile:SetScript("OnClick", UI.ShowProfileEditor)
+    local myProgress = button(main, "My Progress", 100)
+    myProgress:SetPoint("RIGHT", myProfile, "LEFT", -6, 0)
+    myProgress:SetScript("OnClick", UI.ShowProgressEditor)
 
     buildWeek(main)
 
@@ -707,8 +1019,11 @@ end
 
 Core:OnChange(function(kind)
     Refresh()
-    if kind == "PlayerProfile" then
+    if kind == "PlayerProfile" or kind == "RaidProgress" then
         refreshProfileView()
+    end
+    if kind == "RaidProgress" then
+        refreshProgress()
     end
 end)
 
@@ -724,7 +1039,13 @@ SlashCmdList["COMMUNIRAID"] = function(msg)
         else
             UI.ShowProfileEditor()
         end
+    elseif cmd == "progress" then
+        if arg then
+            UI.ShowProgress(arg)
+        else
+            UI.ShowProgressEditor()
+        end
     else
-        say("usage: /craid (calendar), /craid profile (edit yours), /craid profile <name> (view)")
+        say("usage: /craid (calendar), /craid profile [name], /craid progress [name] (yours, or view)")
     end
 end

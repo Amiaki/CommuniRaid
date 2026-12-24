@@ -102,6 +102,7 @@ end
 local function trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
+Logic.Trim = trim
 
 -- "YYYY-MM-DD", "HH:MM" (24h, local time) -> epoch seconds, or nil + reason.
 function Logic.ParseDateTime(dateStr, timeStr)
@@ -342,5 +343,165 @@ function Logic.FormatProfileLines(profile, name, now)
         lines[#lines + 1] = "Availability: " .. profile.availabilityNote
     end
     lines[#lines + 1] = "Last seen: " .. Logic.FormatAgo(profile.lastSeen, now)
+    return lines
+end
+
+---------------------------------------------------------------------------
+-- Raid progress
+-- Progress is self-reported. The "others recent" count is how many OTHER
+-- players say they killed the same boss within the recent window; it is shown
+-- as context next to a kill and must never be worded as verifying it.
+---------------------------------------------------------------------------
+
+Logic.PROGRESS_DISCLAIMER = "Self-reported, unverified."
+Logic.RECENT_NOTE = "\"Others\" = other players who report killing the same boss in the last 7 days."
+    .. " Context only: it does not confirm this kill."
+
+-- Turn the checklist's raw strings into Core:ReportProgress arguments.
+-- form = { raidName, difficulty, bossName }
+-- Returns { raidName, difficulty, bossName }, or nil + reason.
+function Logic.BuildProgressReport(form)
+    local Core = CommuniRaid.Core
+    local out = {
+        raidName = trim(form.raidName),
+        difficulty = trim(form.difficulty),
+        bossName = trim(form.bossName),
+    }
+    for _, f in ipairs({
+        { "raidName", "raid name", Core.MAX_RAID_NAME_LEN },
+        { "difficulty", "difficulty", Core.MAX_DIFFICULTY_LEN },
+        { "bossName", "boss name", Core.MAX_BOSS_NAME_LEN },
+    }) do
+        local v = out[f[1]]
+        if v == "" then
+            return nil, f[2] .. " is required"
+        end
+        if #v > f[3] then
+            return nil, f[2] .. " is limited to " .. f[3] .. " characters"
+        end
+    end
+    return out
+end
+
+-- Distinct { raidName, difficulty } pairs seen on RaidEvents and RaidProgress
+-- records, sorted, for the checklist's raid picker. Events with no difficulty
+-- are listed with "" so the player can type one.
+function Logic.KnownRaids(events, progressList)
+    local seen, out = {}, {}
+    local function add(raidName, difficulty)
+        if type(raidName) ~= "string" or raidName == "" then return end
+        difficulty = difficulty or ""
+        local key = raidName .. "\31" .. difficulty
+        if not seen[key] then
+            seen[key] = true
+            out[#out + 1] = { raidName = raidName, difficulty = difficulty }
+        end
+    end
+    for _, ev in ipairs(events or {}) do add(ev.raidName, ev.difficulty) end
+    for _, rec in ipairs(progressList or {}) do add(rec.raidName, rec.difficulty) end
+    table.sort(out, function(a, b)
+        if a.raidName ~= b.raidName then return a.raidName < b.raidName end
+        return a.difficulty < b.difficulty
+    end)
+    return out
+end
+
+local function othersRecent(raidName, difficulty, boss, player)
+    local n = 0
+    for _, name in ipairs((CommuniRaid.Core:GetRecentKillers(raidName, difficulty, boss))) do
+        if name ~= player then n = n + 1 end
+    end
+    return n
+end
+
+-- Checklist rows for player in (raidName, difficulty): every boss anyone has
+-- reported there, sorted by name, so bosses not yet killed show as unticked.
+-- Rows: { boss, killed (bool), killedAt (or nil), othersRecent (number) }.
+-- player must be the "name-realm" key progress is stored under.
+function Logic.BossChecklist(raidName, difficulty, player)
+    local Core = CommuniRaid.Core
+    local bosses = {}
+    for _, rec in ipairs(Core:GetAllProgress()) do
+        if rec.raidName == raidName and rec.difficulty == difficulty then
+            for boss in pairs(rec.kills) do bosses[boss] = true end
+        end
+    end
+    local mine = Core:GetProgress(player, raidName, difficulty)
+    local rows = {}
+    for boss in pairs(bosses) do
+        local killedAt = mine and mine.kills[boss]
+        rows[#rows + 1] = {
+            boss = boss,
+            killed = killedAt ~= nil,
+            killedAt = killedAt,
+            othersRecent = othersRecent(raidName, difficulty, boss, player),
+        }
+    end
+    table.sort(rows, function(a, b) return a.boss < b.boss end)
+    return rows
+end
+
+local function othersText(n)
+    return n .. (n == 1 and " other" or " others") .. " recent"
+end
+
+-- "[x] Ragnaros - 2 days ago (3 others recent)" / "[ ] Golemagg (0 others recent)"
+function Logic.FormatChecklistRow(row, now)
+    if row.killed then
+        return "[x] " .. row.boss .. " - " .. Logic.FormatAgo(row.killedAt, now)
+            .. " (" .. othersText(row.othersRecent) .. ")"
+    end
+    return "[ ] " .. row.boss .. " (" .. othersText(row.othersRecent) .. ")"
+end
+
+local function sortedKills(rec)
+    local names = {}
+    for boss in pairs(rec.kills) do names[#names + 1] = boss end
+    table.sort(names)
+    return names
+end
+
+local function raidLabel(rec)
+    return rec.raidName .. " (" .. rec.difficulty .. ")"
+end
+
+-- Viewer text for name's progress. records = Core:GetProgressForPlayer(name).
+-- The first line carries the self-reported/unverified label.
+function Logic.FormatProgressLines(name, records, now)
+    local lines = { name .. " - raid progress (" .. Logic.PROGRESS_DISCLAIMER .. ")" }
+    if #records == 0 then
+        lines[#lines + 1] = "No raid progress reported yet."
+        return lines
+    end
+    for _, rec in ipairs(records) do
+        local bosses = sortedKills(rec)
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = raidLabel(rec) .. ": " .. #bosses .. (#bosses == 1 and " boss" or " bosses")
+            .. ", updated " .. Logic.FormatAgo(rec.lastUpdated, now)
+        for _, boss in ipairs(bosses) do
+            lines[#lines + 1] = "  " .. boss .. " - reported " .. Logic.FormatAgo(rec.kills[boss], now)
+                .. " (" .. othersText(othersRecent(rec.raidName, rec.difficulty, boss, rec.player)) .. ")"
+        end
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = Logic.RECENT_NOTE
+    return lines
+end
+
+-- Short lines for the roster tooltip / profile viewer: a labelled header and
+-- one "Raid (Difficulty): N bosses" line per record, at most `limit` (default 3).
+function Logic.FormatProgressSummary(records, limit)
+    limit = limit or 3
+    if #records == 0 then
+        return {}
+    end
+    local lines = { "Raid progress (" .. Logic.PROGRESS_DISCLAIMER .. "):" }
+    for i = 1, math.min(#records, limit) do
+        local n = #sortedKills(records[i])
+        lines[#lines + 1] = raidLabel(records[i]) .. ": " .. n .. (n == 1 and " boss" or " bosses")
+    end
+    if #records > limit then
+        lines[#lines + 1] = "+" .. (#records - limit) .. " more"
+    end
     return lines
 end
