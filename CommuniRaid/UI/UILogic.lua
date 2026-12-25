@@ -505,3 +505,149 @@ function Logic.FormatProgressSummary(records, limit)
     end
     return lines
 end
+
+---------------------------------------------------------------------------
+-- Reviews
+-- Reviews are what other players say about someone. Core gates them (author
+-- signed up for the event, one per author/subject/event, no self-reviews,
+-- hourly limit per author) but nothing proves a review is true, and each
+-- client only knows the reviews it heard. Every view carries REVIEW_DISCLAIMER
+-- in its visible text, worded to match PROGRESS_DISCLAIMER.
+---------------------------------------------------------------------------
+
+Logic.REVIEW_DISCLAIMER = "Community-reported, unverified."
+Logic.REVIEW_NOTE = "Only reviews this client has heard from players in gossip range who were"
+    .. " signed up for that raid. Not a global reputation score; other players may see different numbers."
+
+-- "Molten Core (Normal) - Thu 24 Dec 20:00"
+function Logic.FormatEventLabel(ev)
+    return ev.raidName .. (ev.difficulty ~= "" and (" (" .. ev.difficulty .. ")") or "")
+        .. " - " .. date("%a %d %b %H:%M", ev.startTime)
+end
+
+-- Events from `events` that player can rate: already started and player is
+-- SIGNED_UP for them. Most recent first.
+function Logic.ReviewableEvents(events, player, now)
+    local Core = CommuniRaid.Core
+    local out = {}
+    for _, ev in ipairs(events) do
+        if ev.startTime <= now and Core:IsSignedUp(ev.eventId, player) then
+            out[#out + 1] = ev
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.startTime ~= b.startTime then return a.startTime > b.startTime end
+        return a.eventId < b.eventId
+    end)
+    return out
+end
+
+-- Whether the calendar should offer "Rate this raid" for roster's event.
+function Logic.CanRateEvent(roster, player, now)
+    local ev = roster and roster.event
+    return ev ~= nil and ev.startTime <= now and CommuniRaid.Core:IsSignedUp(ev.eventId, player)
+end
+
+-- Who player can review for roster's event: the leader, then every SIGNED_UP
+-- player in roster order, never player themselves. Names are "name-realm".
+-- Rows: { name, note ("Leader" or a role letter), rated (player's existing
+-- rating for them in this event, or nil) }.
+function Logic.ReviewSubjects(roster, player)
+    local Core = CommuniRaid.Core
+    local out = {}
+    local ev = roster and roster.event
+    if not ev then
+        return out
+    end
+    local me = Core:GetFullName(player)
+    local seen = { [me] = true }
+    local function add(name, note)
+        local full = Core:GetFullName(name)
+        if seen[full] then return end
+        seen[full] = true
+        local rated
+        for _, r in ipairs(Core:GetReviewsForPlayer(full)) do
+            if r.author == me and r.raidEventId == ev.eventId then rated = r.rating end
+        end
+        out[#out + 1] = { name = full, note = note, rated = rated }
+    end
+    add(ev.leader, "Leader")
+    for _, role in ipairs(Core.ROLES) do
+        for _, s in ipairs(roster.roles[role].players) do add(s.player, ROLE_SHORT[role]) end
+    end
+    return out
+end
+
+-- Turn the rate form into Core:SubmitReview arguments.
+-- form = { subject (string or nil), rating (number or nil), tag (string) }
+-- Returns { subject, rating, tag }, or nil + reason. Stricter than Core, which
+-- clamps the rating and truncates the tag, so the player sees why.
+function Logic.BuildReview(form)
+    local Core = CommuniRaid.Core
+    if type(form.subject) ~= "string" or form.subject == "" then
+        return nil, "pick a player to review"
+    end
+    local rating = form.rating
+    if type(rating) ~= "number" or rating ~= math.floor(rating)
+        or rating < Core.MIN_RATING or rating > Core.MAX_RATING then
+        return nil, "pick a rating " .. Core.MIN_RATING .. "-" .. Core.MAX_RATING
+    end
+    local tag = trim(form.tag)
+    if #tag > Core.MAX_TAG_LEN then
+        return nil, "tag is limited to " .. Core.MAX_TAG_LEN .. " characters"
+    end
+    return { subject = form.subject, rating = rating, tag = tag }
+end
+
+-- "4.3/5 average from 6 reviews by 4 players" (agg = Core:GetReviewAggregate).
+function Logic.FormatReviewAggregate(agg)
+    if agg.count == 0 then
+        return "No reviews heard yet."
+    end
+    return string.format("%.1f", agg.average) .. "/" .. CommuniRaid.Core.MAX_RATING .. " average from "
+        .. agg.count .. (agg.count == 1 and " review" or " reviews") .. " by "
+        .. agg.authors .. (agg.authors == 1 and " player" or " players")
+end
+
+local function reviewRaidLabel(r)
+    local ev = CommuniRaid.Core:GetEvent(r.raidEventId)
+    if not ev then
+        return r.raidEventId
+    end
+    return ev.raidName .. (ev.difficulty ~= "" and (" (" .. ev.difficulty .. ")") or "")
+        .. " " .. date("%d %b", ev.startTime)
+end
+
+-- 4/5 by Alice-Forever: "great tank" - Molten Core (Normal) 24 Dec, 2 h ago
+function Logic.FormatReviewRow(r, now)
+    return r.rating .. "/" .. CommuniRaid.Core.MAX_RATING .. " by " .. r.author
+        .. (r.tag ~= "" and (": \"" .. r.tag .. "\"") or "")
+        .. " - " .. reviewRaidLabel(r) .. ", " .. Logic.FormatAgo(r.timestamp, now)
+end
+
+-- Viewer text for name's reviews. aggregate = Core:GetReviewAggregate(name),
+-- reviews = Core:GetReviewsForPlayer(name). The first line carries the
+-- community-reported/unverified label.
+function Logic.FormatReviewLines(name, aggregate, reviews, now)
+    local lines = {
+        name .. " - reviews (" .. Logic.REVIEW_DISCLAIMER .. ")",
+        Logic.FormatReviewAggregate(aggregate),
+    }
+    if #reviews > 0 then
+        lines[#lines + 1] = ""
+        for _, r in ipairs(reviews) do
+            lines[#lines + 1] = Logic.FormatReviewRow(r, now)
+        end
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = Logic.REVIEW_NOTE
+    return lines
+end
+
+-- Short lines for the roster tooltip / profile viewer; empty if no reviews.
+function Logic.FormatReviewSummary(aggregate)
+    if aggregate.count == 0 then
+        return {}
+    end
+    return { "Reviews (" .. Logic.REVIEW_DISCLAIMER .. "):", Logic.FormatReviewAggregate(aggregate) }
+end

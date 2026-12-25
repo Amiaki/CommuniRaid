@@ -3,10 +3,11 @@
 -- Create Event form. A separate Profile frame edits the player's own profile
 -- or shows someone else's cached one. A Progress frame holds the player's own
 -- boss checklist or a read-only view of someone else's self-reported progress.
+-- A Reviews frame holds the "rate this raid" form or a read-only view of the
+-- community-reported reviews about a player.
 -- Hand-rolled CreateFrame widgets, no libraries.
 -- Decisions about what to show live in UILogic.lua so they can be tested
 -- outside the client; this file only builds and fills widgets.
--- Later phases add a Reviews tab.
 
 CommuniRaid = CommuniRaid or {}
 local UI = {}
@@ -43,6 +44,15 @@ local progressPage = 1
 local knownRaidIndex = 0 -- position in Logic.KnownRaids for the < > picker
 local CHECKLIST_ROWS = 10
 local PROGRESS_VIEW_LINES = 20
+
+local reviewsFrame    -- created lazily
+local reviewsMode     -- "rate", or the name of the player being viewed
+local reviewsPage = 1 -- page of the viewer text, or of the subject buttons
+local rateEventId     -- event picked in the rate form
+local rateSubject     -- "name-realm" picked in the rate form
+local rateRating      -- 1..5 picked in the rate form
+local SUBJECT_COLS, SUBJECT_ROWS = 2, 6
+local REVIEW_VIEW_LINES = 20
 
 local function say(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99CommuniRaid|r: " .. msg)
@@ -214,6 +224,7 @@ local function refreshDetail()
         showForm(roster.event, selectedEventId)
     else
         refreshActions(actionState)
+        main.actions.rate:SetShown(Logic.CanRateEvent(roster, Core:GetPlayerFullName(), time()))
     end
 end
 
@@ -345,6 +356,12 @@ local function buildActions(parent)
     a.decline:SetScript("OnClick", function()
         doSignup(Logic.RoleForStatusChange(actionState), "DECLINED")
     end)
+    -- Shown once the event has started, to players signed up for it.
+    a.rate = button(a, "Rate this raid", 118)
+    a.rate:SetPoint("TOPLEFT", 248, -54)
+    a.rate:SetScript("OnClick", function()
+        if selectedEventId then UI.ShowRateRaid(selectedEventId) end
+    end)
     a:Hide()
     return a
 end
@@ -422,6 +439,9 @@ local function showProfileTooltip(owner, name)
     for _, line in ipairs(Logic.FormatProgressSummary(Core:GetProgressForPlayer(name))) do
         GameTooltip:AddLine(line, 1, 0.82, 0, true)
     end
+    for _, line in ipairs(Logic.FormatReviewSummary(Core:GetReviewAggregate(name))) do
+        GameTooltip:AddLine(line, 0.6, 0.8, 1, true)
+    end
     GameTooltip:Show()
 end
 
@@ -493,10 +513,14 @@ local function refreshProfileView()
         return
     end
     local lines = Logic.FormatProfileLines(Core:GetProfile(profileMode), profileMode, time())
-    local summary = Logic.FormatProgressSummary(Core:GetProgressForPlayer(profileMode))
-    if #summary > 0 then
-        lines[#lines + 1] = ""
-        for _, line in ipairs(summary) do lines[#lines + 1] = line end
+    for _, summary in ipairs({
+        Logic.FormatProgressSummary(Core:GetProgressForPlayer(profileMode)),
+        Logic.FormatReviewSummary(Core:GetReviewAggregate(profileMode)),
+    }) do
+        if #summary > 0 then
+            lines[#lines + 1] = ""
+            for _, line in ipairs(summary) do lines[#lines + 1] = line end
+        end
     end
     profileFrame.view:SetText(table.concat(lines, "\n"))
 end
@@ -599,7 +623,7 @@ local function buildProfileFrame()
         frame.title:SetPoint("TOP", 0, -6)
     end
     profileFrame = frame
-    frame:SetSize(360, 270)
+    frame:SetSize(360, 300)
     frame:SetPoint("CENTER", 0, 40)
     frame:SetFrameStrata("DIALOG")
     frame:SetToplevel(true) -- in front of the main frame when both are open
@@ -614,7 +638,7 @@ local function buildProfileFrame()
 
     frame.view = label(frame, "", "GameFontHighlight")
     frame.view:SetPoint("TOPLEFT", 14, -34)
-    frame.view:SetSize(330, 196)
+    frame.view:SetSize(330, 226)
     frame.view:SetJustifyH("LEFT")
     frame.view:SetJustifyV("TOP")
 
@@ -622,6 +646,11 @@ local function buildProfileFrame()
     frame.progress:SetPoint("BOTTOMLEFT", 12, 10)
     frame.progress:SetScript("OnClick", function()
         if profileMode ~= "edit" then UI.ShowProgress(profileMode) end
+    end)
+    frame.reviews = button(frame, "Reviews", 120)
+    frame.reviews:SetPoint("LEFT", frame.progress, "RIGHT", 6, 0)
+    frame.reviews:SetScript("OnClick", function()
+        if profileMode ~= "edit" then UI.ShowReviews(profileMode) end
     end)
 
     frame.edit = buildProfileEditor(frame)
@@ -646,6 +675,7 @@ function UI.ShowProfileEditor()
     setProfileTitle("My Profile")
     profileFrame.view:Hide()
     profileFrame.progress:Hide()
+    profileFrame.reviews:Hide()
     e:Show()
     profileFrame:Show()
 end
@@ -660,6 +690,7 @@ function UI.ShowProfile(name)
     profileFrame.edit:Hide()
     profileFrame.view:Show()
     profileFrame.progress:Show()
+    profileFrame.reviews:Show()
     profileFrame:Show()
     refreshProfileView()
 end
@@ -949,6 +980,301 @@ function UI.ShowProgress(name)
     refreshProgress()
 end
 
+---------------------------------------------------------------------------
+-- Reviews frame
+---------------------------------------------------------------------------
+
+local function setReviewsTitle(text)
+    if reviewsFrame.TitleText then
+        reviewsFrame.TitleText:SetText(text)
+    else
+        reviewsFrame.title:SetText(text)
+    end
+end
+
+local function selectRating(n)
+    rateRating = n
+    for i, b in ipairs(reviewsFrame.rate.ratingButtons) do
+        if i == n then b:LockHighlight() else b:UnlockHighlight() end
+    end
+end
+
+-- Events the player can rate, and the index of rateEventId among them (the
+-- first one if it is not there).
+local function reviewableEvents()
+    local events = Logic.ReviewableEvents(Core:GetAllEvents(), Core:GetPlayerFullName(), time())
+    for i, ev in ipairs(events) do
+        if ev.eventId == rateEventId then return events, i end
+    end
+    rateEventId = events[1] and events[1].eventId
+    return events, 1
+end
+
+local function refreshRate()
+    local r = reviewsFrame.rate
+    local events, index = reviewableEvents()
+    local subjects = {}
+    if rateEventId then
+        r.event:SetText(Logic.FormatEventLabel(events[index]))
+        r.picked:SetText(index .. "/" .. #events)
+        subjects = Logic.ReviewSubjects(Core:GetSignupsForEvent(rateEventId), Core:GetPlayerFullName())
+    else
+        r.event:SetText("No raid to rate yet: you need to be signed up for a raid that has started.")
+        r.picked:SetText("")
+    end
+    local stillListed = false
+    for _, s in ipairs(subjects) do
+        if s.name == rateSubject then stillListed = true end
+    end
+    if not stillListed then rateSubject = nil end
+
+    local items, page, pageCount = Logic.Page(subjects, reviewsPage, #r.subjects)
+    reviewsPage = page
+    for i, b in ipairs(r.subjects) do
+        local s = items[i]
+        b.subject = s and s.name
+        if s then
+            b.text:SetText(s.name .. " (" .. s.note .. ")" .. (s.rated and (" - you: " .. s.rated) or ""))
+            if s.name == rateSubject then b:LockHighlight() else b:UnlockHighlight() end
+            b:Show()
+        else
+            b:Hide()
+        end
+    end
+    r.empty:SetText(rateEventId and #subjects == 0 and "Nobody else is signed up for this raid." or "")
+    r.pageText:SetText(pageCount > 1 and (page .. "/" .. pageCount) or "")
+    r.prev:SetShown(pageCount > 1)
+    r.next:SetShown(pageCount > 1)
+    r.submit:SetEnabled(rateEventId ~= nil)
+end
+
+local function refreshReviewsView()
+    local v = reviewsFrame.view
+    local lines = Logic.FormatReviewLines(reviewsMode, Core:GetReviewAggregate(reviewsMode),
+        Core:GetReviewsForPlayer(reviewsMode), time())
+    local items, page, pageCount = Logic.Page(lines, reviewsPage, REVIEW_VIEW_LINES)
+    reviewsPage = page
+    v.text:SetText(table.concat(items, "\n"))
+    v.pageText:SetText(pageCount > 1 and (page .. "/" .. pageCount) or "")
+    v.prev:SetShown(pageCount > 1)
+    v.next:SetShown(pageCount > 1)
+end
+
+local function refreshReviews()
+    if not (reviewsFrame and reviewsFrame:IsShown()) then
+        return
+    end
+    if reviewsMode == "rate" then
+        refreshRate()
+    else
+        refreshReviewsView()
+    end
+end
+
+local function doSubmitReview()
+    local r = reviewsFrame.rate
+    local review, err = Logic.BuildReview({ subject = rateSubject, rating = rateRating, tag = r.tag:GetText() })
+    if not (review and rateEventId) then
+        r.error:SetText(err or "pick a raid")
+        return
+    end
+    local done, sentOrReason = Core:SubmitReview(review.subject, rateEventId, review.rating, review.tag)
+    if not done then
+        r.error:SetText(tostring(sentOrReason))
+        return
+    end
+    r.error:SetText("")
+    r.tag:SetText("")
+    selectRating(nil)
+    if not sentOrReason then
+        say("review saved locally; not broadcast (no guild/group channel).")
+    end
+    refreshRate()
+end
+
+local function pickRateEvent(delta)
+    local events, index = reviewableEvents()
+    if #events == 0 then
+        return
+    end
+    rateEventId = events[(index + delta - 1) % #events + 1].eventId
+    rateSubject = nil
+    reviewsPage = 1
+    reviewsFrame.rate.error:SetText("")
+    refreshRate()
+end
+
+local function buildRateForm(parent)
+    local r = CreateFrame("Frame", nil, parent)
+    r:SetPoint("TOPLEFT", 14, -34)
+    r:SetSize(412, 400)
+    local LX = 70
+
+    local function row(y, text)
+        local l = label(r, text)
+        l:SetPoint("TOPLEFT", 0, y - 4)
+    end
+
+    row(0, "Raid")
+    local prevEvent = button(r, "<", 22, 20)
+    prevEvent:SetPoint("TOPLEFT", LX - 6, 0)
+    prevEvent:SetScript("OnClick", function() pickRateEvent(-1) end)
+    local nextEvent = button(r, ">", 22, 20)
+    nextEvent:SetPoint("LEFT", prevEvent, "RIGHT", 2, 0)
+    nextEvent:SetScript("OnClick", function() pickRateEvent(1) end)
+    r.picked = label(r, "", "GameFontDisableSmall")
+    r.picked:SetPoint("LEFT", nextEvent, "RIGHT", 6, 0)
+    r.event = label(r, "", "GameFontHighlightSmall")
+    r.event:SetPoint("TOPLEFT", 0, -24)
+    r.event:SetWidth(412)
+    r.event:SetJustifyH("LEFT")
+
+    local heading = label(r, "Who (the leader and players signed up):", "GameFontNormalSmall")
+    heading:SetPoint("TOPLEFT", 0, -46)
+    local pageHolder = CreateFrame("Frame", nil, r)
+    pageHolder:SetPoint("TOPRIGHT", 0, -46)
+    pageHolder:SetSize(90, 16)
+    pager(pageHolder,
+        function() reviewsPage = reviewsPage - 1; refreshRate() end,
+        function() reviewsPage = reviewsPage + 1; refreshRate() end)
+    r.prev, r.next, r.pageText = pageHolder.prev, pageHolder.next, pageHolder.pageText
+
+    local subjectW = 412 / SUBJECT_COLS
+    r.subjects = {}
+    for i = 1, SUBJECT_COLS * SUBJECT_ROWS do
+        local col, rowN = (i - 1) % SUBJECT_COLS, math.floor((i - 1) / SUBJECT_COLS)
+        local b = CreateFrame("Button", nil, r)
+        b:SetSize(subjectW - 4, 18)
+        b:SetPoint("TOPLEFT", col * subjectW, -64 - rowN * 20)
+        b:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("LEFT", 3, 0)
+        b.text:SetPoint("RIGHT", -3, 0)
+        b.text:SetJustifyH("LEFT")
+        b:SetScript("OnClick", function(self)
+            rateSubject = self.subject
+            r.error:SetText("")
+            refreshRate()
+        end)
+        b:Hide()
+        r.subjects[i] = b
+    end
+    r.empty = label(r, "", "GameFontDisableSmall")
+    r.empty:SetPoint("TOPLEFT", 0, -68)
+
+    local y = -64 - SUBJECT_ROWS * 20 - 8
+    row(y, "Rating")
+    r.ratingButtons = {}
+    for i = Core.MIN_RATING, Core.MAX_RATING do
+        local b = button(r, tostring(i), 30)
+        b:SetPoint("TOPLEFT", LX - 6 + (i - 1) * 34, y)
+        b:SetScript("OnClick", function() selectRating(i) end)
+        r.ratingButtons[i] = b
+    end
+
+    row(y - 28, "Tag")
+    r.tag = editBox(r, 240)
+    r.tag:SetMaxLetters(Core.MAX_TAG_LEN)
+    r.tag:SetPoint("TOPLEFT", LX, y - 28)
+    local hint = label(r, "optional", "GameFontDisableSmall")
+    hint:SetPoint("LEFT", r.tag, "RIGHT", 6, 0)
+
+    r.submit = button(r, "Submit Review", 120)
+    r.submit:SetPoint("TOPLEFT", LX - 6, y - 56)
+    r.submit:SetScript("OnClick", doSubmitReview)
+
+    r.error = label(r, "", "GameFontRedSmall")
+    r.error:SetPoint("TOPLEFT", 0, y - 84)
+    r.error:SetWidth(412)
+    r.error:SetJustifyH("LEFT")
+
+    local note = label(r, "Your review is shared with your name on it. Reviewing the same player for the"
+        .. " same raid again replaces your earlier review. Reviews are " .. Logic.REVIEW_DISCLAIMER:lower(),
+        "GameFontDisableSmall")
+    note:SetPoint("TOPLEFT", 0, y - 104)
+    note:SetWidth(412)
+    note:SetJustifyH("LEFT")
+    return r
+end
+
+local function buildReviewsView(parent)
+    local v = CreateFrame("Frame", nil, parent)
+    v:SetPoint("TOPLEFT", 14, -34)
+    v:SetSize(412, 400)
+    v.text = label(v, "", "GameFontHighlightSmall")
+    v.text:SetPoint("TOPLEFT", 0, 0)
+    v.text:SetSize(412, 376)
+    v.text:SetJustifyH("LEFT")
+    v.text:SetJustifyV("TOP")
+    pager(v,
+        function() reviewsPage = reviewsPage - 1; refreshReviewsView() end,
+        function() reviewsPage = reviewsPage + 1; refreshReviewsView() end)
+    return v
+end
+
+local function buildReviewsFrame()
+    local ok, frame = pcall(CreateFrame, "Frame", "CommuniRaidReviewsFrame", UIParent, "BasicFrameTemplateWithInset")
+    if not ok then
+        frame = CreateFrame("Frame", "CommuniRaidReviewsFrame", UIParent)
+        local bg = frame:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        setColor(bg, 0, 0, 0, 0.85)
+        frame.title = label(frame, "", "GameFontNormal")
+        frame.title:SetPoint("TOP", 0, -6)
+    end
+    reviewsFrame = frame
+    frame:SetSize(440, 450)
+    frame:SetPoint("CENTER", 100, 0)
+    frame:SetFrameStrata("DIALOG")
+    frame:SetToplevel(true)
+    frame:SetFrameLevel(20)
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+    frame:Hide()
+    tinsert(UISpecialFrames, "CommuniRaidReviewsFrame")
+
+    frame.rate = buildRateForm(frame)
+    frame.view = buildReviewsView(frame)
+end
+
+-- "Rate this raid": review another participant of a raid the player was
+-- signed up for. eventId preselects that raid if it can be rated.
+function UI.ShowRateRaid(eventId)
+    if not reviewsFrame then
+        buildReviewsFrame()
+    end
+    if eventId and eventId ~= rateEventId then
+        rateEventId = eventId
+        rateSubject = nil
+    end
+    reviewsMode = "rate"
+    reviewsPage = 1
+    reviewsFrame.rate.error:SetText("")
+    selectRating(rateRating)
+    setReviewsTitle("Rate a Raid")
+    reviewsFrame.view:Hide()
+    reviewsFrame.rate:Show()
+    reviewsFrame:Show()
+    refreshReviews()
+end
+
+-- Read-only view of the community-reported reviews about name.
+function UI.ShowReviews(name)
+    if not reviewsFrame then
+        buildReviewsFrame()
+    end
+    reviewsMode = name
+    reviewsPage = 1
+    setReviewsTitle("Reviews - " .. name .. " (community-reported)")
+    reviewsFrame.rate:Hide()
+    reviewsFrame.view:Show()
+    reviewsFrame:Show()
+    refreshReviews()
+end
+
 local function build()
     local ok, frame = pcall(CreateFrame, "Frame", "CommuniRaidMainFrame", UIParent, "BasicFrameTemplateWithInset")
     if not ok then
@@ -992,6 +1318,9 @@ local function build()
     local myProgress = button(main, "My Progress", 100)
     myProgress:SetPoint("RIGHT", myProfile, "LEFT", -6, 0)
     myProgress:SetScript("OnClick", UI.ShowProgressEditor)
+    local rateRaid = button(main, "Rate a Raid", 100)
+    rateRaid:SetPoint("RIGHT", myProgress, "LEFT", -6, 0)
+    rateRaid:SetScript("OnClick", function() UI.ShowRateRaid() end)
 
     buildWeek(main)
 
@@ -1019,11 +1348,14 @@ end
 
 Core:OnChange(function(kind)
     Refresh()
-    if kind == "PlayerProfile" or kind == "RaidProgress" then
+    if kind == "PlayerProfile" or kind == "RaidProgress" or kind == "Review" then
         refreshProfileView()
     end
     if kind == "RaidProgress" then
         refreshProgress()
+    end
+    if kind == "Review" or kind == "RaidEvent" or kind == "Signup" then
+        refreshReviews() -- the rate form depends on events and rosters too
     end
 end)
 
@@ -1045,7 +1377,12 @@ SlashCmdList["COMMUNIRAID"] = function(msg)
         else
             UI.ShowProgressEditor()
         end
+    elseif cmd == "rate" then
+        UI.ShowRateRaid()
+    elseif cmd == "reviews" then
+        UI.ShowReviews(arg or Core:GetPlayerFullName())
     else
-        say("usage: /craid (calendar), /craid profile [name], /craid progress [name] (yours, or view)")
+        say("usage: /craid (calendar), /craid profile [name], /craid progress [name] (yours, or view),"
+            .. " /craid rate, /craid reviews [name]")
     end
 end

@@ -220,9 +220,10 @@ test("handlers are registered on our ADDON_LOADED only, exactly once", function(
     eq(#registered, 0, "registered on another addon's ADDON_LOADED")
     c:fire("ADDON_LOADED", "CommuniRaid")
     c:fire("ADDON_LOADED", "CommuniRaid")
-    eq(#registered, 4)
+    eq(#registered, 5)
     eq(registered[3], "PlayerProfile")
     eq(registered[4], "RaidProgress")
+    eq(registered[5], "Review")
     ok(c.env.CommuniRaidDB and c.env.CommuniRaidDB.events and c.env.CommuniRaidDB.signups, "DB not initialised")
 end)
 
@@ -1218,6 +1219,374 @@ test("ParseSlashCommand: progress [name]", function()
 end)
 
 ---------------------------------------------------------------------------
+-- Core: Review
+---------------------------------------------------------------------------
+
+-- Carol leads a Molten Core run that started an hour ago. Alice, Bob and Dan
+-- are SIGNED_UP (stored under short names, as real Signups are), Tess is
+-- tentative and Nope declined.
+local function reviewSetup(name)
+    local c = newMockClient(name or "Alice")
+    local id = remoteEvent("Carol").eventId
+    c:push("RaidEvent", remoteEvent("Carol", { startTime = NOW - 3600 }))
+    for i, p in ipairs({ "Alice", "Bob", "Dan" }) do
+        c:push("Signup", remoteSignup(p, id, { timestamp = NOW - 100 + i }))
+    end
+    c:push("Signup", remoteSignup("Tess", id, { status = "TENTATIVE" }))
+    c:push("Signup", remoteSignup("Nope", id, { status = "DECLINED" }))
+    return c, id
+end
+
+local function remoteReview(author, subject, eventId, extra)
+    local r = {
+        authorName = author,
+        author = author,
+        subject = subject,
+        raidEventId = eventId,
+        rating = 4,
+        tag = "solid",
+        timestamp = NOW - 10,
+        contentHash = "rev" .. author .. subject,
+    }
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+end
+
+local function reviewCount(c, subject)
+    return #c.Core:GetReviewsForPlayer(subject)
+end
+
+test("SubmitReview stores under name-realm, broadcasts a flat record, fires OnChange", function()
+    local a, id = reviewSetup()
+    local calls = a:watch()
+    local done, sent = a.Core:SubmitReview("Bob", id, 5, "great tank")
+    eq(done, true); eq(sent, true)
+    local list = a.Core:GetReviewsForPlayer("Bob-Forever")
+    eq(#list, 1)
+    local r = list[1]
+    eq(r.subject, "Bob-Forever", "short subject resolves on our realm")
+    eq(r.author, "Alice-Forever"); eq(r.authorName, "Alice-Forever"); eq(r.raidEventId, id)
+    eq(r.rating, 5); eq(r.tag, "great tank"); eq(r.timestamp, NOW); eq(r.acceptedAt, NOW)
+    eq(r.contentHash, "hash0001")
+    eq(#a.broadcasts, 1)
+    local b = a.broadcasts[1]
+    eq(b.recordType, "Review"); eq(b.subject, "Bob-Forever"); eq(b.author, "Alice-Forever")
+    eq(b.authorName, "Alice-Forever"); eq(b.raidEventId, id); eq(b.rating, 5); eq(b.tag, "great tank")
+    eq(b.acceptedAt, nil, "local-only acceptedAt must not go on the wire"); eq(b.contentHash, nil)
+    eq(#calls, 1); eq(calls[1].kind, "Review"); eq(calls[1].record.subject, "Bob-Forever")
+end)
+
+test("SubmitReview clamps rating, truncates tag, keeps the record locally with no channel", function()
+    local a, id = reviewSetup()
+    a.commFail = "no channel"
+    local done, sent, err = a.Core:SubmitReview("Bob-Forever", id, 99, string.rep("t", 60))
+    eq(done, true); eq(sent, false); eq(err, "no channel")
+    local r = a.Core:GetReviewsForPlayer("Bob")[1]
+    eq(r.rating, 5); eq(#r.tag, a.Core.MAX_TAG_LEN)
+    assert(a.Core:SubmitReview("Dan", id, -3))
+    eq(a.Core:GetReviewsForPlayer("Dan")[1].rating, 1); eq(a.Core:GetReviewsForPlayer("Dan")[1].tag, "")
+    assert(a.Core:SubmitReview("Carol", id, 3.9))
+    eq(a.Core:GetReviewsForPlayer("Carol")[1].rating, 3, "rating is floored")
+    for _, bad in ipairs({ "4", 0 / 0, nil, {} }) do
+        local res, reason = a.Core:SubmitReview("Tess", id, bad)
+        eq(res, nil, "accepted rating " .. tostring(bad)); ok(type(reason) == "string")
+    end
+    eq(reviewCount(a, "Tess"), 0)
+end)
+
+test("gate: a review for an unknown eventId is rejected, local and incoming", function()
+    local a = reviewSetup()
+    local calls = a:watch()
+    local res, reason = a.Core:SubmitReview("Bob", "Carol-999-1", 5)
+    eq(res, nil); eq(reason, "unknown event")
+    res, reason = a.Core:SubmitReview("Bob", nil, 5)
+    eq(res, nil); eq(reason, "unknown event")
+    -- Signups exist for the id, but the RaidEvent itself was never heard.
+    a:push("Signup", remoteSignup("Bob", "Carol-999-1"))
+    a:push("Signup", remoteSignup("Dan", "Carol-999-1"))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", "Carol-999-1"))
+    eq(reviewCount(a, "Dan"), 0); eq(#a.broadcasts, 0)
+    eq(#calls, 2, "only the two Signups notified")
+    ok(a.log[#a.log]:find("unknown event"), a.log[#a.log])
+end)
+
+test("gate: an author not SIGNED_UP for the event is rejected, local and incoming", function()
+    local a, id = reviewSetup("Tess") -- Tess is only tentative
+    local res, reason = a.Core:SubmitReview("Bob", id, 5)
+    eq(res, nil); ok(reason:find("not signed up"), reason)
+    eq(#a.broadcasts, 0)
+
+    local m = reviewSetup("Mallory") -- Mallory has no signup at all
+    res = m.Core:SubmitReview("Bob", id, 1)
+    eq(res, nil)
+
+    a:push("Review", remoteReview("Mallory-Forever", "Bob-Forever", id, { rating = 1 }))
+    a:push("Review", remoteReview("Nope-Forever", "Bob-Forever", id, { rating = 1 }))   -- declined
+    a:push("Review", remoteReview("Tess-Forever", "Bob-Forever", id, { rating = 1 }))   -- tentative
+    a:push("Review", remoteReview("Bob-Elsewhere", "Dan-Forever", id, { rating = 1 }))  -- other realm's Bob
+    eq(reviewCount(a, "Bob"), 0); eq(reviewCount(a, "Dan"), 0)
+    ok(a.log[#a.log]:find("Bob%-Elsewhere is not signed up"), a.log[#a.log])
+
+    -- An author who later drops to DECLINED can no longer review.
+    a:push("Review", remoteReview("Dan-Forever", "Bob-Forever", id))
+    eq(reviewCount(a, "Bob"), 1)
+    a:push("Signup", remoteSignup("Dan", id, { status = "DECLINED", timestamp = NOW }))
+    a:push("Review", remoteReview("Dan-Forever", "Alice-Forever", id))
+    eq(reviewCount(a, "Alice"), 0)
+end)
+
+test("gate: self-reviews are rejected, local and incoming", function()
+    local a, id = reviewSetup()
+    local res, reason = a.Core:SubmitReview("Alice", id, 5)
+    eq(res, nil); eq(reason, "cannot review yourself")
+    res = a.Core:SubmitReview("Alice-Forever", id, 5)
+    eq(res, nil)
+    a:push("Review", remoteReview("Bob-Forever", "Bob-Forever", id, { rating = 5 }))
+    eq(reviewCount(a, "Bob"), 0); eq(reviewCount(a, "Alice"), 0); eq(#a.broadcasts, 0)
+    ok(a.log[#a.log]:find("cannot review yourself"), a.log[#a.log])
+    -- A short subject can't sneak past the check: incoming names must be name-realm.
+    a:push("Review", remoteReview("Bob-Forever", "Bob", id, { rating = 5 }))
+    eq(reviewCount(a, "Bob"), 0)
+    ok(a.log[#a.log]:find("bad subject"), a.log[#a.log])
+end)
+
+test("gate: one review per (author, subject, event); a newer one replaces, an older one is ignored", function()
+    local a, id = reviewSetup()
+    local calls = a:watch()
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 2, timestamp = NOW - 50, contentHash = "a" }))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 5, timestamp = NOW - 20, contentHash = "b" }))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 1, timestamp = NOW - 30, contentHash = "c" }))
+    local list = a.Core:GetReviewsForPlayer("Dan")
+    eq(#list, 1, "same author/subject/event stacked")
+    eq(list[1].rating, 5); eq(list[1].hopCount, nil)
+    eq(#calls, 2, "stale replay must not notify")
+
+    -- Our own second review in the same second replaces the first.
+    assert(a.Core:SubmitReview("Dan", id, 3, "ok"))
+    assert(a.Core:SubmitReview("Dan", id, 4, "better"))
+    list = a.Core:GetReviewsForPlayer("Dan")
+    eq(#list, 2, "Bob's + Alice's")
+    local mine = list[1].author == "Alice-Forever" and list[1] or list[2]
+    eq(mine.rating, 4); eq(mine.tag, "better"); eq(mine.timestamp, NOW + 1)
+
+    -- The same pair in a different event is a separate review.
+    local id2 = "Carol-2-2"
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = id2, startTime = NOW - 86400 }))
+    a:push("Signup", remoteSignup("Bob", id2))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id2, { rating = 1, contentHash = "d" }))
+    local agg = a.Core:GetReviewAggregate("Dan")
+    eq(agg.count, 3); eq(agg.authors, 2)
+end)
+
+test("gate: rate limit trips after N accepted reviews per author and resets after the window", function()
+    local a, id = reviewSetup()
+    local N = a.Core.MAX_REVIEWS_PER_WINDOW
+    eq(N, 10); eq(a.Core.REVIEW_RATE_WINDOW, 3600)
+    for i = 1, N do
+        -- Back-dated timestamps must not help: the limit uses our clock at acceptance.
+        a:push("Review", remoteReview("Bob-Forever", "P" .. i .. "-Forever", id, { timestamp = NOW - 100000 }))
+    end
+    for i = 1, N do eq(reviewCount(a, "P" .. i .. "-Forever"), 1, "review " .. i .. " under the limit dropped") end
+    a:push("Review", remoteReview("Bob-Forever", "P11-Forever", id))
+    eq(reviewCount(a, "P11-Forever"), 0, "review past the limit accepted")
+    ok(a.log[#a.log]:find("rate limit"), a.log[#a.log])
+    -- Other authors are unaffected.
+    a:push("Review", remoteReview("Dan-Forever", "P11-Forever", id))
+    eq(reviewCount(a, "P11-Forever"), 1)
+
+    a.clock.now = NOW + 3599
+    a:push("Review", remoteReview("Bob-Forever", "P12-Forever", id))
+    eq(reviewCount(a, "P12-Forever"), 0, "window not over yet")
+    a.clock.now = NOW + 3600
+    a:push("Review", remoteReview("Bob-Forever", "P12-Forever", id))
+    eq(reviewCount(a, "P12-Forever"), 1, "limit should reset after the window")
+end)
+
+test("gate: the local player is rate limited too", function()
+    local a, id = reviewSetup()
+    for i = 1, a.Core.MAX_REVIEWS_PER_WINDOW do
+        assert(a.Core:SubmitReview("P" .. i, id, 4))
+    end
+    local res, reason = a.Core:SubmitReview("Bob", id, 4)
+    eq(res, nil); ok(reason:find("rate limit"), reason)
+    eq(#a.broadcasts, a.Core.MAX_REVIEWS_PER_WINDOW)
+    a.clock.now = NOW + 3600
+    ok(a.Core:SubmitReview("Bob", id, 4), "limit should reset after the window")
+end)
+
+test("gate: fail closed when the event is known but no roster data has been heard", function()
+    local a = newMockClient("Alice")
+    local id = remoteEvent("Carol").eventId
+    a:push("RaidEvent", remoteEvent("Carol"))
+    local calls = a:watch()
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id))
+    eq(reviewCount(a, "Dan"), 0, "unverifiable review accepted")
+    ok(a.log[#a.log]:find("no roster data"), a.log[#a.log])
+    local res, reason = a.Core:SubmitReview("Dan", id, 4)
+    eq(res, nil); ok(reason:find("no roster data"), reason)
+    eq(#calls, 0)
+    -- Once the roster arrives, a fresh review is checked normally. The earlier
+    -- one is not resurrected: rejected reviews are not buffered.
+    a:push("Signup", remoteSignup("Bob", id))
+    eq(reviewCount(a, "Dan"), 0)
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { contentHash = "again" }))
+    eq(reviewCount(a, "Dan"), 1)
+end)
+
+test("invalid incoming Review fields are dropped and logged", function()
+    local a, id = reviewSetup()
+    for _, bad in ipairs({
+        { rating = 0 }, { rating = 6 }, { rating = 4.5 }, { rating = "4" }, { tag = string.rep("x", 41) },
+        { tag = 5 }, { subject = "Dan" }, { subject = "" }, { raidEventId = "" }, { timestamp = "now" },
+        { authorName = "Mallory-Forever" }, { author = "Bob", authorName = "Bob" },
+    }) do
+        a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, bad))
+    end
+    eq(reviewCount(a, "Dan"), 0, "invalid review stored")
+    eq(#a.log, 12, "each rejection should be logged")
+    ok(a.log[11]:find("Mallory%-Forever is not Bob%-Forever"), a.log[11])
+    -- Exactly at the caps is fine.
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 1, tag = string.rep("x", 40) }))
+    eq(reviewCount(a, "Dan"), 1)
+end)
+
+test("GetReviewsForPlayer / GetReviewAggregate", function()
+    local a, id = reviewSetup()
+    eq(reviewCount(a, "Dan"), 0)
+    local empty = a.Core:GetReviewAggregate("Dan")
+    eq(empty.count, 0); eq(empty.average, nil); eq(empty.authors, 0)
+    eq(#a.Core:GetReviewsForPlayer(nil), 0)
+
+    local id2 = "Carol-2-2"
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = id2, startTime = NOW - 86400 }))
+    a:push("Signup", remoteSignup("Bob", id2))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 5, timestamp = NOW - 30 }))
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id2, { rating = 2, timestamp = NOW - 20, contentHash = "x" }))
+    a:push("Review", remoteReview("Carol-Forever", "Dan-Forever", id, { rating = 4, timestamp = NOW - 40 }))
+    eq(reviewCount(a, "Dan"), 2, "Carol is the leader, not SIGNED_UP: her review is dropped")
+    a:push("Signup", remoteSignup("Carol", id))
+    a:push("Review", remoteReview("Carol-Forever", "Dan-Forever", id, { rating = 4, timestamp = NOW - 40, contentHash = "y" }))
+    a:push("Review", remoteReview("Bob-Forever", "Alice-Forever", id, { rating = 1 }))
+
+    local list = a.Core:GetReviewsForPlayer("Dan")
+    eq(#list, 3)
+    eq(list[1].timestamp, NOW - 20, "newest first"); eq(list[2].timestamp, NOW - 30); eq(list[3].timestamp, NOW - 40)
+    eq(list[1].author, "Bob-Forever"); eq(list[3].author, "Carol-Forever", "author is always kept")
+    eq(#a.Core:GetReviewsForPlayer("Dan-Forever"), 3)
+    eq(#a.Core:GetReviewsForPlayer("Dan-Elsewhere"), 0)
+    local agg = a.Core:GetReviewAggregate("Dan")
+    eq(agg.count, 3); eq(agg.authors, 2, "Bob twice is one voice")
+    ok(math.abs(agg.average - 11 / 3) < 1e-9, "average " .. tostring(agg.average))
+    eq(a.Core:GetReviewAggregate("Alice").count, 1)
+end)
+
+test("IsSignedUp / GetFullName / GetAllEvents", function()
+    local a, id = reviewSetup()
+    ok(a.Core:IsSignedUp(id, "Bob")); ok(a.Core:IsSignedUp(id, "Bob-Forever"))
+    ok(not a.Core:IsSignedUp(id, "Bob-Elsewhere")); ok(not a.Core:IsSignedUp(id, "Tess"))
+    ok(not a.Core:IsSignedUp(id, "Nobody")); ok(not a.Core:IsSignedUp("nope", "Bob"))
+    eq(a.Core:GetFullName("Bob"), "Bob-Forever"); eq(a.Core:GetFullName("Bob-Elsewhere"), "Bob-Elsewhere")
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-0-0", startTime = NOW - 86400 }))
+    local all = a.Core:GetAllEvents()
+    eq(#all, 2); eq(all[1].eventId, "Carol-0-0")
+end)
+
+---------------------------------------------------------------------------
+-- UILogic: reviews
+---------------------------------------------------------------------------
+
+test("ReviewableEvents / CanRateEvent: started events the player is signed up for", function()
+    local a, id = reviewSetup()
+    local L = a.Logic
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-3-3", startTime = NOW + 3600 })) -- future
+    a:push("Signup", remoteSignup("Alice", "Carol-3-3"))
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-4-4", startTime = NOW - 60 }))   -- tentative
+    a:push("Signup", remoteSignup("Alice", "Carol-4-4", { status = "TENTATIVE" }))
+    a:push("RaidEvent", remoteEvent("Carol", { eventId = "Carol-5-5", startTime = NOW - 86400 }))
+    a:push("Signup", remoteSignup("Alice", "Carol-5-5"))
+    local list = L.ReviewableEvents(a.Core:GetAllEvents(), "Alice-Forever", NOW)
+    eq(#list, 2)
+    eq(list[1].eventId, id, "most recent first"); eq(list[2].eventId, "Carol-5-5")
+    ok(L.CanRateEvent(a.Core:GetSignupsForEvent(id), "Alice-Forever", NOW))
+    ok(not L.CanRateEvent(a.Core:GetSignupsForEvent("Carol-3-3"), "Alice-Forever", NOW), "not started")
+    ok(not L.CanRateEvent(a.Core:GetSignupsForEvent("Carol-4-4"), "Alice-Forever", NOW), "tentative")
+    ok(not L.CanRateEvent(a.Core:GetSignupsForEvent("unknown"), "Alice-Forever", NOW))
+    ok(not L.CanRateEvent(nil, "Alice-Forever", NOW))
+    eq(L.FormatEventLabel(list[1]), "Molten Core (Normal) - Thu 24 Dec 11:00")
+end)
+
+test("ReviewSubjects: leader then SIGNED_UP players, never self, marks own existing rating", function()
+    local a, id = reviewSetup()
+    local L = a.Logic
+    assert(a.Core:SubmitReview("Dan", id, 3))
+    local subjects = L.ReviewSubjects(a.Core:GetSignupsForEvent(id), "Alice-Forever")
+    eq(#subjects, 3, "Carol, Bob, Dan (no Alice, no tentative/declined)")
+    eq(subjects[1].name, "Carol-Forever"); eq(subjects[1].note, "Leader")
+    eq(subjects[2].name, "Bob-Forever"); eq(subjects[2].note, "D"); eq(subjects[2].rated, nil)
+    eq(subjects[3].name, "Dan-Forever"); eq(subjects[3].rated, 3)
+    eq(#L.ReviewSubjects(a.Core:GetSignupsForEvent("unknown"), "Alice-Forever"), 0)
+    -- Every subject offered is one SubmitReview accepts.
+    for _, s in ipairs(subjects) do
+        ok(a.Core:SubmitReview(s.name, id, 4), "subject " .. s.name .. " rejected")
+    end
+end)
+
+test("BuildReview validates the rate form and its output is accepted by SubmitReview", function()
+    local a, id = reviewSetup()
+    local L = a.Logic
+    local r = assert(L.BuildReview({ subject = "Bob-Forever", rating = 5, tag = "  great tank " }))
+    eq(r.subject, "Bob-Forever"); eq(r.rating, 5); eq(r.tag, "great tank")
+    ok(a.Core:SubmitReview(r.subject, id, r.rating, r.tag))
+    eq(L.BuildReview({ subject = "Bob-Forever", rating = 3 }).tag, "", "tag is optional")
+    for _, bad in ipairs({
+        { rating = 5 }, { subject = "", rating = 5 }, { subject = "Bob-Forever" },
+        { subject = "Bob-Forever", rating = 0 }, { subject = "Bob-Forever", rating = 6 },
+        { subject = "Bob-Forever", rating = 2.5 }, { subject = "Bob-Forever", rating = 3, tag = string.rep("t", 41) },
+    }) do
+        local res, err = L.BuildReview(bad)
+        eq(res, nil); ok(type(err) == "string")
+    end
+end)
+
+test("review viewer/summary text carries the community-reported disclaimer and authors", function()
+    local a, id = reviewSetup()
+    local L = a.Logic
+    eq(L.REVIEW_DISCLAIMER, "Community-reported, unverified.")
+    local none = L.FormatReviewLines("Dan", a.Core:GetReviewAggregate("Dan"), a.Core:GetReviewsForPlayer("Dan"), NOW)
+    eq(none[1], "Dan - reviews (Community-reported, unverified.)")
+    eq(none[2], "No reviews heard yet.")
+    eq(none[#none], L.REVIEW_NOTE)
+    eq(#L.FormatReviewSummary(a.Core:GetReviewAggregate("Dan")), 0)
+
+    a:push("Review", remoteReview("Bob-Forever", "Dan-Forever", id, { rating = 5, tag = "great tank", timestamp = NOW - 7200 }))
+    a:push("Review", remoteReview("Alice-Forever", "Dan-Forever", id, { rating = 2, tag = "", timestamp = NOW - 60 }))
+    local agg = a.Core:GetReviewAggregate("Dan")
+    eq(L.FormatReviewAggregate(agg), "3.5/5 average from 2 reviews by 2 players")
+    local lines = L.FormatReviewLines("Dan", agg, a.Core:GetReviewsForPlayer("Dan"), NOW)
+    eq(lines[1], "Dan - reviews (Community-reported, unverified.)")
+    eq(lines[4], "2/5 by Alice-Forever - Molten Core (Normal) 24 Dec, 1 min ago")
+    eq(lines[5], "5/5 by Bob-Forever: \"great tank\" - Molten Core (Normal) 24 Dec, 2 h ago")
+    ok(table.concat(lines, "\n"):find("Not a global reputation score", 1, true))
+    for _, word in ipairs({ "verified", "corroborated", "confirmed", "trusted" }) do
+        for _, line in ipairs(lines) do
+            local lower = line:lower()
+            ok(not lower:find(" " .. word, 1, true) or lower:find("un" .. word, 1, true), "overclaiming text: " .. line)
+        end
+    end
+    local summary = L.FormatReviewSummary(agg)
+    eq(summary[1], "Reviews (Community-reported, unverified.):")
+    eq(summary[2], "3.5/5 average from 2 reviews by 2 players")
+    eq(L.FormatReviewAggregate({ count = 1, average = 4, authors = 1 }), "4.0/5 average from 1 review by 1 player")
+end)
+
+test("ParseSlashCommand: rate / reviews [name]", function()
+    local L = newMockClient("Alice").Logic
+    eq(L.ParseSlashCommand("rate"), "rate")
+    local cmd, arg = L.ParseSlashCommand("Reviews Bob-Forever")
+    eq(cmd, "reviews"); eq(arg, "Bob-Forever")
+end)
+
+---------------------------------------------------------------------------
 -- Integration with the real Comm.lua
 ---------------------------------------------------------------------------
 
@@ -1354,6 +1723,42 @@ test("integration: progress gossip accumulates on peers; spoofed progress is ref
     assert(bob.Core:ReportProgress("Molten Core", "Normal", "Lucifron"))
     flush()
     eq(select(2, alice.Core:GetRecentKillers("Molten Core", "Normal", "Lucifron")), 2)
+end)
+
+test("integration: review gossip between real Comm clients; forged and off-roster reviews refused", function()
+    local clients, flush = newGuild({ "Carol", "Alice", "Bob", "Mallory" })
+    local alice, bob = clients.Alice, clients.Bob
+    local id = clients.Carol.Core:CreateEvent(eventFields())
+    flush()
+    assert(alice.Core:Signup(id, "DPS", "SIGNED_UP"))
+    assert(bob.Core:Signup(id, "TANK", "SIGNED_UP"))
+    flush()
+    local bobCalls = {}
+    bob.Core:OnChange(function(kind, r) bobCalls[#bobCalls + 1] = kind .. ":" .. r.author end)
+
+    local done, sent = alice.Core:SubmitReview("Bob", id, 5, "great tank")
+    eq(done, true); eq(sent, true)
+    flush()
+    local seen = bob.Core:GetReviewsForPlayer("Bob")
+    eq(#seen, 1, "Bob did not receive Alice's review")
+    eq(seen[1].author, "Alice-Forever"); eq(seen[1].rating, 5); eq(seen[1].tag, "great tank")
+    eq(seen[1].contentHash, alice.Core:GetReviewsForPlayer("Bob")[1].contentHash)
+    eq(#bobCalls, 1); eq(bobCalls[1], "Review:Alice-Forever")
+    eq(#clients.Carol.Core:GetReviewsForPlayer("Bob"), 1, "relayed to the leader too")
+
+    -- Mallory is not on the roster: her own client refuses, and a hand-built
+    -- broadcast passes Comm but every peer's Core drops it.
+    eq(clients.Mallory.Core:SubmitReview("Bob", id, 1), nil)
+    local mComm = clients.Mallory.env.CommuniRaid.Comm
+    ok(mComm.Broadcast({ recordType = "Review", subject = "Bob-Forever", author = "Mallory-Forever",
+        authorName = "Mallory-Forever", raidEventId = id, rating = 1, tag = "awful" }))
+    flush()
+    eq(#bob.Core:GetReviewsForPlayer("Bob"), 1)
+    -- Signing as Alice without claiming authorName = Alice is refused by Comm itself.
+    local okSpoof = mComm.Broadcast({ recordType = "Review", subject = "Bob-Forever", author = "Alice-Forever",
+        authorName = "Mallory-Forever", raidEventId = id, rating = 1, tag = "" })
+    eq(okSpoof, false, "Comm let Mallory sign as someone else")
+    eq(#bobCalls, 1)
 end)
 
 ---------------------------------------------------------------------------

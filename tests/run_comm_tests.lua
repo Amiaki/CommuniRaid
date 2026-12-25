@@ -475,6 +475,30 @@ test("self-reported validation: RaidProgress whose author is not the player is d
     ok(not sentOk, "local Broadcast of someone else's progress allowed"); ok(reason:find("player"), reason)
 end)
 
+test("review validation: author != signer and self-reviews are dropped; roster checks are left to Core", function()
+    local w = newWorld()
+    local bob = newClient(w, "Bob", { guild = "G" })
+    bob:listen("Review")
+    local function review(fields)
+        local r = { recordType = "Review", subject = "Dan-Forever", author = "Carol-Forever",
+            authorName = "Carol-Forever", raidEventId = "Eve-1-1", rating = 4, tag = "" }
+        for k, v in pairs(fields) do r[k] = v end
+        return forgeRecord(bob, r)
+    end
+    deliver(bob, review({ authorName = "Mallory-Forever" }), "Mallory-Forever")
+    deliver(bob, review({ subject = "Carol-Forever" }))
+    eq(#bob.received, 0, "spoofed/self Review delivered")
+    eq(#bob.sent, 0, "spoofed/self Review relayed")
+    -- Comm has no roster data, so a well-formed review is delivered and relayed
+    -- for Core (and peers) to check.
+    deliver(bob, review({}))
+    eq(#bob.received, 1, "genuine Review dropped")
+    eq(#bob.sent, 1, "genuine Review not relayed")
+    local sentOk, reason = bob.Comm.Broadcast({ recordType = "Review", subject = "Dan-Forever",
+        author = "Carol-Forever", raidEventId = "Eve-1-1", rating = 4, tag = "" })
+    ok(not sentOk, "local Broadcast of someone else's review allowed"); ok(reason:find("signer"), reason)
+end)
+
 test("records missing required fields or with a forged contentHash are dropped", function()
     local w = newWorld()
     local bob = newClient(w, "Bob", { guild = "G" })

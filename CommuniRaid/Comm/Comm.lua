@@ -174,10 +174,12 @@ local function isNonEmptyString(v)
 end
 
 -- Per-recordType signer checks. Each returns true or false + reason.
+-- These are stateless. The Review checks that need stored data (known event,
+-- author on its roster, one per (author, subject, eventId), per-author rate
+-- limit) live in Core, so a client that lacks the roster still relays a review
+-- for peers that have it.
 -- TODO later phases:
 --   Signup: authorName must equal the signing player, and eventId must reference a known RaidEvent.
---   Review: authorName must appear in the referenced event's roster/signups; one per
---           (author, subject, eventId); local per-author rate limit.
 local signerRules = {
     RaidEvent = function(record)
         if record.authorName ~= record.leader then
@@ -194,6 +196,15 @@ local signerRules = {
     RaidProgress = function(record)
         if record.authorName ~= record.player then
             return false, "RaidProgress author is not the player"
+        end
+        return true
+    end,
+    Review = function(record)
+        if record.authorName ~= record.author then
+            return false, "Review author is not the signer"
+        end
+        if record.author == record.subject then
+            return false, "Review of oneself"
         end
         return true
     end,

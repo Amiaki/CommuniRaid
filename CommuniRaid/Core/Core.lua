@@ -1,6 +1,6 @@
 -- CommuniRaid Core.lua
 -- Addon lifecycle, SavedVariables schema/versioning + migration, and the
--- RaidEvent / Signup / PlayerProfile / RaidProgress data layer. See DESIGN.md for data model.
+-- RaidEvent / Signup / PlayerProfile / RaidProgress / Review data layer. See DESIGN.md for data model.
 
 CommuniRaid = CommuniRaid or {}
 CommuniRaid.SCHEMA_VERSION = 1
@@ -23,6 +23,13 @@ local MAX_BOSS_NAME_LEN = 64
 local MAX_BOSSES = 40           -- bosses per (player, raid, difficulty)
 local MAX_CLOCK_SKEW = 300      -- kills this far in the future still count as recent
 local RECENT_KILL_WINDOW = 7 * 86400 -- roughly one raid lockout
+local MIN_RATING, MAX_RATING = 1, 5
+local MAX_TAG_LEN = 40          -- Review tag, in bytes
+-- Local review rate limit (DESIGN.md section 2): once this many reviews from
+-- one author have been accepted within REVIEW_RATE_WINDOW seconds (by our own
+-- clock), further reviews from that author are dropped until the window moves.
+local MAX_REVIEWS_PER_WINDOW = 10
+local REVIEW_RATE_WINDOW = 3600
 
 Core.ROLES = { "TANK", "HEAL", "DPS" }
 Core.VALID_ROLES = VALID_ROLES
@@ -40,6 +47,11 @@ Core.MAX_BOSS_NAME_LEN = MAX_BOSS_NAME_LEN
 Core.MAX_BOSSES = MAX_BOSSES
 Core.MAX_CLOCK_SKEW = MAX_CLOCK_SKEW
 Core.RECENT_KILL_WINDOW = RECENT_KILL_WINDOW
+Core.MIN_RATING = MIN_RATING
+Core.MAX_RATING = MAX_RATING
+Core.MAX_TAG_LEN = MAX_TAG_LEN
+Core.MAX_REVIEWS_PER_WINDOW = MAX_REVIEWS_PER_WINDOW
+Core.REVIEW_RATE_WINDOW = REVIEW_RATE_WINDOW
 
 local function log(msg)
     msg = "|cff33ff99CommuniRaid|r: " .. msg
@@ -56,6 +68,7 @@ end
 --   CommuniRaidDB.signups[eventId][player]  = Signup
 --   CommuniRaidDB.profiles["name-realm"]    = PlayerProfile
 --   CommuniRaidDB.progress["name-realm"][raidName][difficulty] = RaidProgress
+--   CommuniRaidDB.reviews[subject][raidEventId][author] = Review  (name-realm keys)
 ---------------------------------------------------------------------------
 
 local function db()
@@ -138,8 +151,8 @@ end
 
 local subscribers = {}
 
--- callbackFn(kind, record) where kind is "RaidEvent", "Signup", "PlayerProfile"
--- or "RaidProgress".
+-- callbackFn(kind, record) where kind is "RaidEvent", "Signup", "PlayerProfile",
+-- "RaidProgress" or "Review".
 function Core:OnChange(callbackFn)
     assert(type(callbackFn) == "function", "callbackFn must be a function")
     subscribers[#subscribers + 1] = callbackFn
@@ -344,6 +357,41 @@ local function progressWire(stored)
     }
 end
 
+-- "Name-Realm": a name without "-" and a non-empty realm. Reviews only accept
+-- full names so "Bob" and "Bob-Forever" can never be two different subjects or
+-- slip past the self-review check.
+local function isFullName(v)
+    return isNonEmptyString(v) and v:find("^[^-]+%-.+$") ~= nil
+end
+
+local function validateReview(r)
+    if not isFullName(r.subject) then return false, "bad subject" end
+    if not isFullName(r.author) then return false, "bad author" end
+    if not isNonEmptyString(r.raidEventId) then return false, "missing raidEventId" end
+    local rating = r.rating
+    if type(rating) ~= "number" or rating ~= math.floor(rating) or rating < MIN_RATING or rating > MAX_RATING then
+        return false, "bad rating"
+    end
+    if not isShortString(r.tag, MAX_TAG_LEN) then return false, "bad tag" end
+    if type(r.timestamp) ~= "number" then return false, "missing timestamp" end
+    return true
+end
+
+-- Flat wire record for Comm.Broadcast. Built field by field so local-only
+-- fields (acceptedAt) never go on the wire. contentHash is left to Comm.
+local function reviewWire(stored)
+    return {
+        recordType = "Review",
+        subject = stored.subject,
+        author = stored.author,
+        authorName = stored.authorName,
+        raidEventId = stored.raidEventId,
+        rating = stored.rating,
+        tag = stored.tag,
+        timestamp = stored.timestamp,
+    }
+end
+
 ---------------------------------------------------------------------------
 -- Store
 ---------------------------------------------------------------------------
@@ -435,6 +483,95 @@ local function storeProgress(record)
     return changed
 end
 
+-- "Name" -> "Name-<our realm>"; names that already carry a realm (or when our
+-- realm is unknown) are returned unchanged.
+local function fullNameOf(name)
+    if not isNonEmptyString(name) or name:find("-", 1, true) then
+        return name
+    end
+    local realm = localRealm()
+    return realm and (name .. "-" .. realm) or name
+end
+
+-- Signup for "name-realm" on eventId. Signups are keyed by the short UnitName
+-- the signer published, so a name on our own realm also matches its short form.
+local function signupFor(eventId, name)
+    local forEvent = db().signups[eventId]
+    if not (forEvent and isNonEmptyString(name)) then
+        return nil
+    end
+    if forEvent[name] then
+        return forEvent[name]
+    end
+    local short, realm = name:match("^([^-]+)%-(.+)$")
+    if short and realm == localRealm() then
+        return forEvent[short]
+    end
+    return nil
+end
+
+-- Reviews from author that we accepted within the rate window. acceptedAt is
+-- our own clock at acceptance, not the author-supplied timestamp, so an author
+-- cannot dodge the limit by back-dating. A replaced review keeps one slot,
+-- stamped with the time of the replacement.
+local function recentReviewCount(author, now)
+    local n = 0
+    for _, byEvent in pairs(db().reviews) do
+        for _, byAuthor in pairs(byEvent) do
+            local r = byAuthor[author]
+            if r and r.acceptedAt > now - REVIEW_RATE_WINDOW then
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+
+-- Abuse gates from DESIGN.md section 2, applied identically to reviews we
+-- author and reviews heard from the network. r must already pass
+-- validateReview. Fails closed: a review we cannot check against a known event
+-- and roster is rejected, not accepted on trust.
+-- Returns true or false + reason.
+local function checkReviewGates(r, now)
+    if r.subject == r.author then
+        return false, "cannot review yourself"
+    end
+    if not db().events[r.raidEventId] then
+        return false, "unknown event"
+    end
+    if not next(db().signups[r.raidEventId] or {}) then
+        return false, "no roster data for event, cannot verify author"
+    end
+    local s = signupFor(r.raidEventId, r.author)
+    if not (s and s.status == "SIGNED_UP") then
+        return false, r.author .. " is not signed up for the event"
+    end
+    if recentReviewCount(r.author, now) >= MAX_REVIEWS_PER_WINDOW then
+        return false, "rate limit: " .. r.author .. " already has " .. MAX_REVIEWS_PER_WINDOW
+            .. " reviews in the last hour"
+    end
+    return true
+end
+
+-- One review per (author, subject, raidEventId): a newer one replaces the old
+-- by last-write-wins. Returns true if the store changed.
+local function storeReview(record, now)
+    local reviews = db().reviews
+    local byEvent = reviews[record.subject] and reviews[record.subject][record.raidEventId]
+    if not isNewer(record, byEvent and byEvent[record.author]) then
+        return false
+    end
+    if not byEvent then
+        reviews[record.subject] = reviews[record.subject] or {}
+        byEvent = {}
+        reviews[record.subject][record.raidEventId] = byEvent
+    end
+    local copy = storedCopy(record)
+    copy.acceptedAt = now
+    byEvent[record.author] = copy
+    return true
+end
+
 ---------------------------------------------------------------------------
 -- Network receive
 ---------------------------------------------------------------------------
@@ -518,10 +655,37 @@ local function onRaidProgress(record)
     end
 end
 
+-- Reviews (DESIGN.md section 2): the author must be the signer (Comm checks
+-- this too), and every abuse gate applies exactly as for a local review. A
+-- review rejected here (e.g. it arrived before the event's roster did) is not
+-- retried later; Comm will already have relayed it for peers who can check it.
+local function onReview(record)
+    if record.authorName ~= record.author then
+        log("dropped Review: author " .. tostring(record.authorName)
+            .. " is not " .. tostring(record.author))
+        return
+    end
+    local ok, reason = validateReview(record)
+    if not ok then
+        log("dropped Review from " .. tostring(record.authorName) .. ": " .. reason)
+        return
+    end
+    local now = time()
+    ok, reason = checkReviewGates(record, now)
+    if not ok then
+        log("dropped Review from " .. record.authorName .. ": " .. reason)
+        return
+    end
+    if storeReview(record, now) then
+        notify("Review", db().reviews[record.subject][record.raidEventId][record.author])
+    end
+end
+
 Core._OnRaidEvent = onRaidEvent
 Core._OnSignup = onSignup
 Core._OnPlayerProfile = onPlayerProfile
 Core._OnRaidProgress = onRaidProgress
+Core._OnReview = onReview
 Core._EncodeKills = encodeKills
 Core._DecodeKills = decodeKills
 
@@ -735,6 +899,62 @@ function Core:ReportProgress(raidName, difficulty, bossName)
     return name, sent, (not sent) and err or nil
 end
 
+-- Reviews the player `subject` (a short name resolves on our own realm) for
+-- raidEventId, as the current player. rating is floored and clamped to
+-- MIN_RATING..MAX_RATING; tag is optional and truncated to MAX_TAG_LEN bytes.
+-- Runs the same abuse gates as incoming reviews before anything is stored:
+-- no self-reviews, the event must be known, we must be SIGNED_UP for it, and
+-- we must be under the hourly review limit. Reviewing the same subject for the
+-- same event again replaces the earlier review.
+-- Returns true, sent, broadcastErr on success; nil, reason otherwise.
+function Core:SubmitReview(subject, raidEventId, rating, tag)
+    local author = playerFullName()
+    if not isFullName(author) then
+        return nil, "player name unavailable"
+    end
+    subject = fullNameOf(subject)
+    if not isFullName(subject) then
+        return nil, "unknown player " .. tostring(subject)
+    end
+    if not isNonEmptyString(raidEventId) then
+        return nil, "unknown event"
+    end
+    if type(rating) ~= "number" or rating ~= rating then
+        return nil, "rating must be a number"
+    end
+    rating = math.max(MIN_RATING, math.min(MAX_RATING, math.floor(rating)))
+    tag = type(tag) == "string" and clampText(tag, MAX_TAG_LEN) or ""
+
+    local byEvent = db().reviews[subject] and db().reviews[subject][raidEventId]
+    local record = {
+        recordType = "Review",
+        subject = subject,
+        author = author,
+        authorName = author,
+        raidEventId = raidEventId,
+        rating = rating,
+        tag = tag,
+        timestamp = nextTimestamp(byEvent and byEvent[author]),
+    }
+    local ok, reason = validateReview(record)
+    if not ok then
+        return nil, reason
+    end
+    local now = time()
+    ok, reason = checkReviewGates(record, now)
+    if not ok then
+        return nil, reason
+    end
+    storeReview(record, now)
+    local stored = db().reviews[subject][raidEventId][author]
+    local sent, hashOrErr = CommuniRaid.Comm.Broadcast(reviewWire(stored))
+    if sent then
+        stored.contentHash = hashOrErr
+    end
+    notify("Review", stored)
+    return true, sent, (not sent) and hashOrErr or nil
+end
+
 ---------------------------------------------------------------------------
 -- Queries
 ---------------------------------------------------------------------------
@@ -863,6 +1083,77 @@ function Core:GetRecentKillers(raidName, difficulty, bossName, withinSeconds)
     return out, #out
 end
 
+-- Reviews carry:
+--   subject, author (both "name-realm"), raidEventId, rating, tag, timestamp,
+--   acceptedAt (our clock when we accepted it; local only, never broadcast)
+-- Every review is tied to its author, never anonymous. They are what other
+-- players said, gated only by the checks in checkReviewGates.
+
+-- Accepted reviews about subject (short names resolve on our own realm),
+-- newest first.
+function Core:GetReviewsForPlayer(subject)
+    local out = {}
+    for _, byAuthor in pairs(lookupByName(db().reviews, subject) or {}) do
+        for _, r in pairs(byAuthor) do
+            out[#out + 1] = r
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.timestamp ~= b.timestamp then return a.timestamp > b.timestamp end
+        if a.author ~= b.author then return a.author < b.author end
+        return a.raidEventId < b.raidEventId
+    end)
+    return out
+end
+
+-- { count, average (nil when count is 0), authors } for subject, where authors
+-- is the number of distinct reviewers (the corroboration count: one author
+-- reviewing the same player across five raids is still one voice).
+--
+-- LIMITATION: this summarises only the reviews this client happened to hear
+-- (directly or via relay) and could check against an event and roster it also
+-- heard. It is community-reported data from whoever was in gossip range, not a
+-- verified or global reputation score; two clients can show different numbers
+-- for the same player. The UI must label it that way.
+function Core:GetReviewAggregate(subject)
+    local reviews = Core:GetReviewsForPlayer(subject)
+    local sum, authors, distinct = 0, {}, 0
+    for _, r in ipairs(reviews) do
+        sum = sum + r.rating
+        if not authors[r.author] then
+            authors[r.author] = true
+            distinct = distinct + 1
+        end
+    end
+    return {
+        count = #reviews,
+        average = #reviews > 0 and (sum / #reviews) or nil,
+        authors = distinct,
+    }
+end
+
+-- "Name" -> "Name-<our realm>"; full names are returned unchanged.
+function Core:GetFullName(name)
+    return fullNameOf(name)
+end
+
+-- True if name (short or "name-realm") has a SIGNED_UP Signup for eventId.
+-- This is the roster check the review gate uses.
+function Core:IsSignedUp(eventId, name)
+    local s = signupFor(eventId, fullNameOf(name))
+    return s ~= nil and s.status == "SIGNED_UP"
+end
+
+-- Every known event, sorted by start time.
+function Core:GetAllEvents()
+    local out = {}
+    for _, ev in pairs(db().events) do
+        out[#out + 1] = ev
+    end
+    table.sort(out, byStartTime)
+    return out
+end
+
 -- Events starting in [epochDayStart, next local midnight), sorted by start.
 function Core:GetEventsForDay(epochDayStart)
     local dayEnd = Core:NextDayStart(epochDayStart)
@@ -968,6 +1259,7 @@ local function registerHandlers()
     CommuniRaid.Comm.RegisterHandler("Signup", onSignup)
     CommuniRaid.Comm.RegisterHandler("PlayerProfile", onPlayerProfile)
     CommuniRaid.Comm.RegisterHandler("RaidProgress", onRaidProgress)
+    CommuniRaid.Comm.RegisterHandler("Review", onReview)
     handlersRegistered = true
 end
 
